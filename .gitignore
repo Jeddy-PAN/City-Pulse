@@ -1,0 +1,38 @@
+# ---- 样本数据：只保留说明，样本文件和抓取清单都不入库（ADR-006）----
+# manifest.json 记录了存档包的全部成员，单次运行就有数 MB，属于本地日志
+samples/**
+!samples/
+!samples/README.md
+
+# ---- 证书 / 密钥 / 本地环境 ----
+*.crt
+*.cer
+*.pem
+*.p12
+*.jks
+.env
+.env.*
+
+# ---- Java ----
+target/
+build/
+.gradle/
+*.class
+*.log
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# ---- IDE / OS ----
+.idea/
+*.iml
+.vscode/
+.DS_Store
+Thumbs.db
+
+# ---- 本地数据：原始层 BlobStore 根目录（ADR-004、D03 §8）----
+data/

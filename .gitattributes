@@ -1,0 +1,8 @@
+# 统一使用 LF，避免 Windows / WSL 混用时出现换行差异
+* text=auto eol=lf
+*.cmd text eol=crlf
+*.bat text eol=crlf
+*.zip binary
+*.xlsx binary
+*.pdf binary
+*.png binary
