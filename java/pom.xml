@@ -24,6 +24,7 @@
         <spring-modulith.version>2.2.0</spring-modulith.version>
         <!-- 不由 Boot 管理的依赖（D09 §4） -->
         <json-schema-validator.version>3.0.9</json-schema-validator.version>
+        <zstd-jni.version>1.6.0-2</zstd-jni.version>
     </properties>
 
     <dependencyManagement>
@@ -83,6 +84,13 @@
             <groupId>com.networknt</groupId>
             <artifactId>json-schema-validator</artifactId>
             <version>${json-schema-validator.version}</version>
+        </dependency>
+
+        <!-- rawstore：zstd 压缩（D03 §8.3） -->
+        <dependency>
+            <groupId>com.github.luben</groupId>
+            <artifactId>zstd-jni</artifactId>
+            <version>${zstd-jni.version}</version>
         </dependency>
 
         <!-- 模块化单体（ADR-002）+ 事件发布注册表（ADR-003） -->

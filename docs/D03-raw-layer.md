@@ -3,7 +3,7 @@
 | 项目 | 内容 |
 |---|---|
 | 文档编号 | D03 |
-| 版本 | v0.4（初稿） |
+| 版本 | v0.5（初稿） |
 | 日期 | 2026-12-11 |
 | 上游文档 | D00 总体架构（ADR-004）、D02 采集层 |
 | 下游文档 | D04 处理层、D05 数据模型、D09 部署与运维 |
@@ -159,7 +159,7 @@ p 或 n 不存在时，对应的比较自动成立。
 
 ## 5. 清单表（概念级）
 
-字段类型、索引细节在 D05 定稿。所有表在 `raw` schema 下，**只有 rawstore 写**（D00 §6.1）。
+**表结构以 `java/src/main/resources/db/migration/V2__raw.sql` 为准**（2026-12-14 起；rawstore 的内部表不放进 D05，D05 只管 Staging / Core / Mart）。所有表在 `raw` schema 下，**只有 rawstore 写**（D00 §6.1）。
 
 ### 5.1 `raw.blob` 物理对象
 
@@ -555,3 +555,4 @@ zstd 的 Java 实现用 `zstd-jni`（D09 §4）。
 | v0.2 | 2026-12-11 | §14 zstd 实现定稿（D09 §4） |
 | v0.3 | 2026-12-14 | RV01：§4 重写时间线规则（新增向前延伸、拆分、不变式、排序与锁）；§5 新增 `raw.sighting`、`start_uncertain`、`invalid` 成员；§6 改为 ZipFile 随机读取、跳过目录条目、兼容两种字典文件名、无效成员不进时间线；`change_hash` 改由调用方计算（`ContentInspector`）；§7、§8.2、§9、§10、§13 同步 |
 | v0.4 | 2026-12-14 | RV02：§4 新增规则 0（同刻冲突）、不变式 I2 与唯一约束、不变式论证；拆分改按版本键查确认、c₋/c₊ 严格不等、p′ 元信息与 `derived_from`；§5 `raw.sighting` 改键、新增 `conflict`、`raw.bundle.status` / `last_committed_seq` / 受影响区间；§6.1 断点续跑与按批累加、`expectedFilenames`；§7 事件补 `variant` / `partition_key` / `affected_range`，新增 `RawTimelineAdjusted`；§9 / §10 / §13 / §14 同步 |
+| v0.5 | 2026-12-14 | 第 3a 步代码落地：§5 表结构以 V2__raw.sql 为准；§9 接口 V1 差异——内容用 `byte[]`、`recordSighting` 带 mode、`landBundle` / `forEachNewMember` 在 3c 加入；`land()` 只接受 live / refetch |
