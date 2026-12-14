@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "City Pulse 源站配置 datasets/sources.yaml（D01 §2.1、§7.1）",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["sources"],
+  "properties": {
+    "sources": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "hosts", "rate_limit", "tls_profile"],
+        "properties": {
+          "id": { "type": "string", "pattern": "^[a-z][a-z0-9_]*$" },
+          "hosts": {
+            "type": "array", "minItems": 1, "uniqueItems": true,
+            "items": { "type": "string", "pattern": "^[a-z0-9.-]+$" }
+          },
+          "rate_limit": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["rps", "concurrency"],
+            "properties": {
+              "rps": { "type": "number", "exclusiveMinimum": 0 },
+              "concurrency": { "type": "integer", "minimum": 1 }
+            }
+          },
+          "tls_profile": { "type": "string", "pattern": "^[a-z0-9_-]+$" },
+          "user_agent": { "type": "string", "minLength": 1 }
+        }
+      }
+    }
+  }
+}

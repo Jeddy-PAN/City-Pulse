@@ -22,6 +22,8 @@
         <java.version>25</java.version>
         <!-- 与 Boot 4.2 配套（同日发布） -->
         <spring-modulith.version>2.2.0</spring-modulith.version>
+        <!-- 不由 Boot 管理的依赖（D09 §4） -->
+        <json-schema-validator.version>3.0.9</json-schema-validator.version>
     </properties>
 
     <dependencyManagement>
@@ -70,6 +72,17 @@
             <groupId>org.postgresql</groupId>
             <artifactId>postgresql</artifactId>
             <scope>runtime</scope>
+        </dependency>
+
+        <!-- catalog：YAML 解析（Jackson 3）+ JSON Schema 校验（D01 §6.2） -->
+        <dependency>
+            <groupId>tools.jackson.dataformat</groupId>
+            <artifactId>jackson-dataformat-yaml</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>com.networknt</groupId>
+            <artifactId>json-schema-validator</artifactId>
+            <version>${json-schema-validator.version}</version>
         </dependency>
 
         <!-- 模块化单体（ADR-002）+ 事件发布注册表（ADR-003） -->

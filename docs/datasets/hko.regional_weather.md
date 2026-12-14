@@ -3,7 +3,7 @@
 | 项目 | 内容 |
 |---|---|
 | dataset_id | `hko.regional_weather` |
-| 状态 | draft（首批，设计中） |
+| 状态 | active（配置已落地：`datasets/hko.regional_weather/dataset.yaml`） |
 | 发布机构 | 香港天文台（hk-hko） |
 | CKAN 数据集 | **5 个**，每个要素一个（见 §1）；平台把它们聚合成一个数据集 |
 | 官方更新频率 | Every 10 Minutes |
@@ -133,3 +133,4 @@ resources:
 |---|---|---|
 | v0.1 | 2026-12-11 | 从 R01、D01 v0.5 §3.1 / §7.3 / §10、D02 v0.4 §3.1 / §5.2 / §9.5 / §14 迁出 |
 | v0.2 | 2026-12-14 | RV01：能见度 `access` 改为 `static_file`；补充空文件、包内结构、存档时间的样本观察和处理方式 |
+| v0.3 | 2026-12-14 | 状态改为 active；配置以 `datasets/hko.regional_weather/dataset.yaml` 为准；湿度 / 风 / 气压的存档起点暂按 2020-06-30 上限估计（weather-Q2） |

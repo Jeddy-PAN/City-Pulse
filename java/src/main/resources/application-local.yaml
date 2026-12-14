@@ -3,9 +3,4 @@ spring:
   datasource:
     url: jdbc:postgresql://localhost:5432/citypulse
     username: citypulse
-    password: ${CITYPULSE_DB_PASSWORD:citypulse-dev}
-
-citypulse:
-  rawstore:
-    local-fs:
-      root: ../data
+    password=[REDACTED_PASSWORD]

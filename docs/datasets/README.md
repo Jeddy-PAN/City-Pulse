@@ -8,7 +8,7 @@
 |---|---|---|---|---|---|
 | `aahk.flight` | 航班信息 | 机管局 | 11 | 首批 · 设计中 | [aahk.flight.md](aahk.flight.md) |
 | `immd.daily_passenger` | 口岸每日出入境人次 | 入境处 | 12 | 首批 · 设计中 | [immd.daily_passenger.md](immd.daily_passenger.md) |
-| `hko.regional_weather` | 各区天气（5 个要素） | 天文台 | 13 | 首批 · 设计中 | [hko.regional_weather.md](hko.regional_weather.md) |
+| `hko.regional_weather` | 各区天气（5 个要素） | 天文台 | 13 | 首批 · **active**（已配置） | [hko.regional_weather.md](hko.regional_weather.md) |
 | `censtatd.visitor` | 访港旅客 / 港人出境 | 统计处 | 38 | 首批 · 设计中 | [censtatd.visitor.md](censtatd.visitor.md) |
 
 "候选编号"指 2026-12-11 候选清单（`datagovhk-candidates.csv`）里的编号，只用于追溯。

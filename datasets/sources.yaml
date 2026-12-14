@@ -1,0 +1,27 @@
+# 源站（D01 §2.1；说明见 docs/reference/sources.md）。
+# 限速是保守估计：源站都没公布限制，上线后按 429 和响应变慢再调。
+sources:
+  - id: hko
+    hosts: [data.weather.gov.hk]
+    rate_limit: { rps: 1, concurrency: 2 }
+    tls_profile: default
+  - id: immd
+    hosts: [www.immd.gov.hk]
+    rate_limit: { rps: 0.5, concurrency: 1 }
+    tls_profile: default
+  - id: censtatd
+    hosts: [www.censtatd.gov.hk]
+    rate_limit: { rps: 0.5, concurrency: 1 }
+    tls_profile: default
+  - id: aahk
+    hosts: [www.hongkongairport.com]
+    rate_limit: { rps: 0.5, concurrency: 1 }
+    tls_profile: default
+  - id: datagovhk_archive
+    hosts: [app.data.gov.hk]
+    rate_limit: { rps: 1, concurrency: 2 }
+    tls_profile: default
+  - id: datagovhk_ckan
+    hosts: [data.gov.hk]
+    rate_limit: { rps: 1, concurrency: 1 }
+    tls_profile: default

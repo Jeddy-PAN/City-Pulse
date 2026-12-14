@@ -3,7 +3,7 @@
 | 项目 | 内容 |
 |---|---|
 | 文档编号 | D01 |
-| 版本 | v0.8 |
+| 版本 | v0.9 |
 | 日期 | 2026-12-11 |
 | 上游文档 | D00 总体架构 |
 | 下游文档 | D02 采集层、D04 处理层、D05 数据模型 |
@@ -453,7 +453,7 @@ catalog.config_revision   每次从 Git 加载的版本（commit、哈希、时�
 | 编号 | 问题 | 建议 |
 |---|---|---|
 | ADR-005 | 配置存放方式 | ✅ 已定：YAML 放 Git，启动时同步（§6） |
-| D01-Q5 | 配置字段名和约束（§7）定稿 | 第一段代码时在 `contracts/catalog/` 写 JSON Schema |
+| D01-Q5 | 配置字段名和约束（§7）定稿 | ✅ 2026-12-14：`contracts/catalog/sources.schema.json`、`dataset.schema.json` 已按 §7.2 约束表实现；以 Schema 为准，`schema_versions` 留到 D04 写映射时再加进 YAML |
 
 > 原 D01-Q1～Q4 是数据集或参考数据的问题，已迁到对应档案：Q1 → `docs/reference/control_points.md`，Q2 → `aahk.flight`（flight-Q1），Q3 → `hko.regional_weather`（weather-Q1），Q4 → `docs/reference/weather_stations.md`。
 
@@ -471,3 +471,4 @@ catalog.config_revision   每次从 Git 加载的版本（commit、哈希、时�
 | v0.6 | 2026-12-11 | 迁出数据集专属内容（D00 §0.2）：§1 改为档案与 ID 规则；§2 允许一个平台数据集聚合多个 CKAN 数据集；§3.1 改为分类判断方法；§6.1 / §7 改为通用骨架和字段约束；§8 改为通用参考数据规则；§10 迁出 Q1～Q4 |
 | v0.7 | 2026-12-14 | RV01：§2.3 非主变体调度、无变体填 `default`；§3 shape 只描述源数据、`partitioned` 限定为按时间分区、`access` 只看模板、去掉 `on_change`、`cumulative` 新增 `revisions`；§3.1 判断方法同步；§7.2 补 `data_dictionary_url`、`revisions`、`min_records`、变体 schedule，约束表同步；§8.2 别名字段 `source` 改名 `dataset` |
 | v0.8 | 2026-12-14 | RV02：§2.3 删除"新 schema 时抓非主变体"，改为每周 + 手动触发；§3.1 `revisions: none` 需相邻两天和长跨度两种对比，新增前缀断言约束；§7.2 新增 `records_path`、`request_rejection`；§9 `ref_alias` 字段改为 `dataset` |
+| v0.9 | 2026-12-14 | D01-Q5 定稿：JSON Schema 落地（第 2 步代码） |

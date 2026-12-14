@@ -1,0 +1,230 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "City Pulse 数据集配置 datasets/<dataset_id>/dataset.yaml（D01 §7.2）",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["dataset", "resources"],
+  "properties": {
+    "dataset": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "provider", "title_en", "status"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-z][a-z0-9_]*\\.[a-z][a-z0-9_]*$" },
+        "ckan_id": { "type": "string", "minLength": 1 },
+        "provider": { "type": "string", "minLength": 1 },
+        "title_en": { "type": "string", "minLength": 1 },
+        "title_tc": { "type": "string", "minLength": 1 },
+        "data_dictionary_url": { "$ref": "#/$defs/url" },
+        "status": { "enum": ["draft", "active", "superseded", "retired"] },
+        "successor_id": { "type": "string" },
+        "license_note": { "type": "string" }
+      }
+    },
+    "resources": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/resource" }
+    }
+  },
+  "$defs": {
+    "url": { "type": "string", "pattern": "^https?://" },
+    "duration": { "type": "string", "pattern": "^[1-9][0-9]*(s|m|h|d)$" },
+    "date": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+    "relativeDay": { "type": "string", "pattern": "^D([+-][0-9]+)?$" },
+
+    "schedule": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "every": { "$ref": "#/$defs/duration" },
+        "cron": { "type": "string", "minLength": 9 },
+        "tz": { "type": "string" },
+        "partitions": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/relativeDay" } },
+        "stop_after_new_content": { "enum": ["daily"] }
+      },
+      "oneOf": [ { "required": ["every"] }, { "required": ["cron"] } ]
+    },
+
+    "classification": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["shape", "publication", "access", "backfill"],
+      "properties": {
+        "shape": { "enum": ["snapshot", "event", "statistic", "reference", "record"] },
+        "publication": { "enum": ["overwrite", "rolling", "cumulative", "partitioned"] },
+        "access": { "enum": ["static_file", "param_api"] },
+        "backfill": { "enum": ["archive", "self_contained", "api_window", "none"] },
+        "revisions": { "enum": ["none", "possible"] }
+      }
+    },
+
+    "variant": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "url": { "$ref": "#/$defs/url" },
+        "primary": { "type": "boolean" },
+        "labels_only": { "type": "boolean" },
+        "schedule": { "$ref": "#/$defs/schedule" }
+      }
+    },
+
+    "validator": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "properties": {
+        "expect_content": { "enum": ["csv", "json", "xml", "zip"] },
+        "json_path": { "type": "string" },
+        "equals": {},
+        "min_size": { "type": "integer", "minimum": 1 },
+        "min_records": { "type": "integer", "minimum": 0 },
+        "records_path": { "type": "string" }
+      },
+      "dependentRequired": { "json_path": ["equals"], "records_path": ["min_records"] }
+    },
+
+    "resource": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "source", "format", "classification", "schedule", "freshness"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*){2,}$" },
+        "ckan_id": { "type": "string", "minLength": 1 },
+        "data_dictionary_url": { "$ref": "#/$defs/url" },
+        "source": { "type": "string", "pattern": "^[a-z][a-z0-9_]*$" },
+        "url": { "$ref": "#/$defs/url" },
+        "url_template": { "type": "string", "pattern": "^https?://.*\\{[a-z_]+\\}" },
+        "params": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["type"],
+            "properties": {
+              "type": { "enum": ["date"] },
+              "format": { "type": "string" },
+              "range": { "type": "array", "minItems": 2, "maxItems": 2, "items": { "$ref": "#/$defs/relativeDay" } }
+            }
+          }
+        },
+        "url_history": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["url"],
+            "properties": {
+              "url": { "$ref": "#/$defs/url" },
+              "valid_from": { "$ref": "#/$defs/date" },
+              "valid_to": { "$ref": "#/$defs/date" }
+            }
+          }
+        },
+        "variants": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": { "enum": ["en", "tc", "sc"] },
+          "additionalProperties": { "$ref": "#/$defs/variant" }
+        },
+        "format": { "enum": ["csv", "json", "xml", "xlsx", "zip"] },
+        "encoding": { "type": "string", "minLength": 1 },
+        "classification": { "$ref": "#/$defs/classification" },
+        "schedule": { "$ref": "#/$defs/schedule" },
+        "freshness": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["expected_interval"],
+          "properties": { "expected_interval": { "$ref": "#/$defs/duration" } }
+        },
+        "backfill": {
+          "type": "object",
+          "additionalProperties": false,
+          "minProperties": 1,
+          "properties": {
+            "via": { "type": "string", "pattern": "^[a-z][a-z0-9_]*$" },
+            "earliest": { "$ref": "#/$defs/date" },
+            "window": { "type": "array", "minItems": 2, "maxItems": 2, "items": { "$ref": "#/$defs/relativeDay" } }
+          }
+        },
+        "finalize": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["after_fetches"],
+          "properties": { "after_fetches": { "type": "integer", "minimum": 1 } }
+        },
+        "hash_scope": {
+          "type": "object",
+          "additionalProperties": false,
+          "minProperties": 1,
+          "properties": {
+            "select": { "type": "string", "minLength": 1 },
+            "ignore": { "type": "array", "items": { "type": "string" } }
+          }
+        },
+        "validators": { "type": "array", "items": { "$ref": "#/$defs/validator" } },
+        "request_rejection": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["status"],
+            "properties": {
+              "status": { "type": "integer", "minimum": 400, "maximum": 599 },
+              "body_contains": { "type": "string", "minLength": 1 }
+            }
+          }
+        },
+        "schema_versions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["effective_from", "mapping"],
+            "properties": {
+              "effective_from": { "$ref": "#/$defs/date" },
+              "mapping": { "type": "string", "pattern": "^mappings/[a-z0-9_.-]+\\.yaml$" }
+            }
+          }
+        }
+      },
+      "allOf": [
+        {
+          "$comment": "static_file：固定 URL，不能有模板和参数",
+          "if": { "required": ["classification"], "properties": { "classification": { "required": ["access"], "properties": { "access": { "const": "static_file" } } } } },
+          "then": { "required": ["url"], "not": { "anyOf": [ { "required": ["url_template"] }, { "required": ["params"] } ] } }
+        },
+        {
+          "$comment": "param_api：必须有模板和参数，不能有固定 URL",
+          "if": { "required": ["classification"], "properties": { "classification": { "required": ["access"], "properties": { "access": { "const": "param_api" } } } } },
+          "then": { "required": ["url_template", "params"], "not": { "required": ["url"] } }
+        },
+        {
+          "$comment": "partitioned：按时间分区，需要重抓窗口和定稿规则（D02 §5.3）",
+          "if": { "required": ["classification"], "properties": { "classification": { "required": ["publication"], "properties": { "publication": { "const": "partitioned" } } } } },
+          "then": { "required": ["url_template", "params", "finalize"], "properties": { "schedule": { "required": ["partitions"] } } }
+        },
+        {
+          "$comment": "只有 cumulative 声明 revisions，且必须声明（D01 §3）",
+          "if": { "required": ["classification"], "properties": { "classification": { "required": ["publication"], "properties": { "publication": { "const": "cumulative" } } } } },
+          "then": { "properties": { "classification": { "required": ["revisions"] } } },
+          "else": { "properties": { "classification": { "not": { "required": ["revisions"] } } } }
+        },
+        {
+          "if": { "required": ["classification"], "properties": { "classification": { "required": ["backfill"], "properties": { "backfill": { "const": "archive" } } } } },
+          "then": { "required": ["backfill"], "properties": { "backfill": { "required": ["via", "earliest"], "not": { "required": ["window"] } } } }
+        },
+        {
+          "if": { "required": ["classification"], "properties": { "classification": { "required": ["backfill"], "properties": { "backfill": { "const": "api_window" } } } } },
+          "then": { "required": ["backfill"], "properties": { "backfill": { "required": ["window"], "not": { "required": ["via"] } } } }
+        },
+        {
+          "if": { "required": ["classification"], "properties": { "classification": { "required": ["backfill"], "properties": { "backfill": { "enum": ["self_contained", "none"] } } } } },
+          "then": { "not": { "required": ["backfill"] } }
+        }
+      ]
+    }
+  }
+}

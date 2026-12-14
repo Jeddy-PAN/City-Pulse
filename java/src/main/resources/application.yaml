@@ -1,16 +1,14 @@
 spring:
   application:
     name: city-pulse
-  datasource:
-    url: ${CITYPULSE_DB_URL}
-    username: ${CITYPULSE_DB_USER}
-    password: ${CITYPULSE_DB_PASSWORD}
+  # 数据源：本机用 application-local.yaml；部署时用标准环境变量
+  # SPRING_DATASOURCE_URL / SPRING_DATASOURCE_USERNAME / SPRING_DATASOURCE_PASSWORD；测试由 Testcontainers 提供
   flyway:
     locations: classpath:db/migration
   modulith:
     events:
       jdbc:
-        # V1 暂由 Modulith 自建事件发布表；以后改由 Flyway 管理
+        # V1 暂由 Modulith 自建事件发布表；以后改由 Flyway 管理（D09 §4.1）
         schema-initialization:
           enabled: true
 
@@ -21,7 +19,12 @@ management:
         include: health,info,prometheus
 
 citypulse:
+  catalog:
+    # 注册表 YAML 和 JSON Schema 在仓库根目录（ADR-005、ADR-006），默认相对 java/ 目录
+    root: ${CITYPULSE_CATALOG_ROOT:../datasets}
+    contracts-root: ${CITYPULSE_CONTRACTS_ROOT:../contracts/catalog}
+    git-commit: ${GIT_COMMIT:}
   rawstore:
     backend: local-fs
     local-fs:
-      root: ${CITYPULSE_RAWSTORE_LOCAL_FS_ROOT:./data}
+      root: ${CITYPULSE_RAWSTORE_LOCAL_FS_ROOT:../data}
