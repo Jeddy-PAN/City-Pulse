@@ -29,7 +29,7 @@
 | 资源 | shape | publication | access | backfill | 依据 |
 |---|---|---|---|---|---|
 | 气温 / 湿度 / 风 / 气压 | `snapshot` | `overwrite` | `static_file` | `archive` | 每次只给最新一个时刻；固定 URL；存档 API 有版本 |
-| 能见度 | `snapshot` | `overwrite` | `param_api` | **`none`** | 动态接口，存档里查不到 |
+| 能见度 | `snapshot` | `overwrite` | `static_file` | **`none`** | 固定 URL（查询参数固定的动态接口）；存档里查不到 |
 
 ## 3. 样本观察
 
@@ -46,6 +46,9 @@
 | 存档重复 | 2023-07 气温月包 22,341 个文件，只有 4,454 个不同内容 【事实】 |
 | 存档体积 | 气温月包：2020-07 约 3.4 MB，2023-07 约 18.9 MB；近期日包约 120 KB 【事实】 |
 | 响应头 | 静态 CSV 有 ETag 和 Last-Modified 【事实】 |
+| 空文件 | 2020-07 气温月包里每天 21:46～21:47 有一个只有表头的 68 字节 CSV，共 31 个 【事实】 |
+| 包内结构 | 存档包内条目不按时间排序；早期月包有一个目录条目；2023-07 月包的字典文件名为 `2021-05-19-data-dictionary.pdf` 【事实】 |
+| 存档时间 | 存档版本时间集中在每 10 分钟的第 8、9 分钟（2026-12-09：144 个里 138 个） 【事实】 |
 
 ## 4. 采集计划及理由
 
@@ -75,7 +78,9 @@
 ## 7. 特殊情况
 
 - 一个平台数据集对应 5 个 CKAN 数据集，`ckan_id` 写在资源上（D01 §2.3）；
-- 存档按约 2 分钟一版保存，但数据 10 分钟才变一次，解包后按哈希去重。
+- 存档按约 2 分钟一版保存，但数据 10 分钟才变一次，解包后按哈希去重；
+- 只含表头的空 CSV：live 拿到时隔离，存档里的登记为无效成员、不进时间线（快照型默认 `min_records: 1`，D02 §7、D03 §6.1）；
+- 存档版本时间一般早于 live 抓取时间，每晚补齐时大多是"向前延伸"，不产生新版本（D03 §4.3）。
 
 ## 8. 配置草案
 
@@ -108,7 +113,7 @@ resources:
     source: hko
     url: https://data.weather.gov.hk/weatherAPI/opendata/opendata.php?dataType=LTMV&lang=en&rformat=csv
     format: csv
-    classification: { shape: snapshot, publication: overwrite, access: param_api, backfill: none }
+    classification: { shape: snapshot, publication: overwrite, access: static_file, backfill: none }
     schedule: { every: 10m }
     freshness: { expected_interval: 10m }
     validators: [ { expect_content: csv } ]
@@ -127,3 +132,4 @@ resources:
 | 版本 | 日期 | 修改 |
 |---|---|---|
 | v0.1 | 2026-12-11 | 从 R01、D01 v0.5 §3.1 / §7.3 / §10、D02 v0.4 §3.1 / §5.2 / §9.5 / §14 迁出 |
+| v0.2 | 2026-12-14 | RV01：能见度 `access` 改为 `static_file`；补充空文件、包内结构、存档时间的样本观察和处理方式 |

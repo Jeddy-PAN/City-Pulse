@@ -36,3 +36,4 @@ Thumbs.db
 
 # ---- 本地数据：原始层 BlobStore 根目录（ADR-004、D03 §8）----
 data/
+agents-output

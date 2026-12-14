@@ -3,7 +3,7 @@
 | 项目 | 内容 |
 |---|---|
 | 文档编号 | D01 |
-| 版本 | v0.6 |
+| 版本 | v0.8 |
 | 日期 | 2026-12-11 |
 | 上游文档 | D00 总体架构 |
 | 下游文档 | D02 采集层、D04 处理层、D05 数据模型 |
@@ -118,7 +118,7 @@ ReferenceData（参考数据：被多个数据集引用的实体）
 | `url_history` | 历史 URL 及其生效期（补数时拿旧 URL 查存档） |
 | `format` | `csv / json / xml / xlsx / zip` |
 | `encoding` | 声明的编码；BOM 由处理层识别 |
-| `variants` | 语言变体；**数值只采一个主变体（en）**，其他变体只用于取中文标签 |
+| `variants` | 语言变体；**数值只采一个主变体（en）**，其他变体只用于取中文标签。非主变体默认**每周抓一次**，可用 `variants.<lang>.schedule` 覆盖，也可通过 `IngestFacade` 手动触发（例如更新 schema 配置时顺手抓一次）。没有语言变体的资源，版本键里的 variant 固定为 `default` |
 | `classification` | 四个分类维度（§3） |
 | `schedule` | 采集计划（语义见 D02 §5） |
 | `freshness` | 预期更新间隔，用于新鲜度告警（D02 §12） |
@@ -158,23 +158,41 @@ ReferenceData（参考数据：被多个数据集引用的实体）
 
 | 维度 | 取值 | 决定什么 | 用在哪层 |
 |---|---|---|---|
-| **数据形态** `shape` | `snapshot` 快照 / `event` 事件 / `statistic` 统计 / `reference` 参考 / `record` 明细 | 怎么转成时间序列 | 处理层 |
-| **发布方式** `publication` | `overwrite` 覆盖 / `rolling` 滚动窗口 / `cumulative` 累积全量 / `partitioned` 按参数分区 / `on_change` 变化触发 | 怎么轮询、怎么去重 | 采集层 |
-| **接入方式** `access` | `static_file` 静态文件 / `param_api` 带参数的 API | 用哪个 Connector | 采集层 |
+| **数据形态** `shape` | `snapshot` 快照 / `event` 事件 / `statistic` 统计 / `reference` 参考 / `record` 明细 | 怎么转成时间序列（只描述源数据本身） | 处理层 |
+| **发布方式** `publication` | `overwrite` 覆盖 / `rolling` 滚动窗口 / `cumulative` 累积全量（需声明 `revisions`）/ `partitioned` 按时间分区 | 怎么轮询、怎么去重 | 采集层 |
+| **接入方式** `access` | `static_file` 固定 URL / `param_api` URL 模板展开 | 用哪个 Connector | 采集层 |
 | **可补数性** `backfill` | `archive` 有存档 / `self_contained` 文件自带全部历史 / `api_window` API 有回溯窗口 / `none` 不可补 | 补数怎么做 | 采集层 |
 
 > `record` 明细型在 D00 v0.2 新增（示例：`aahk.flight`）。
+
+**补充规则（v0.7，RV01 #1）**：
+
+- **`shape` 只描述源数据本身**。"从快照推导事件"之类是处理层的映射算子（D04），不是一种形态：源数据是快照就标 `snapshot`；
+- **`partitioned` 专指按时间分区、会收敛定稿的资源**（D02 §5.3）。以后遇到按静态维度（地区代码等）分区的接口，再把"分区"拆成独立属性（D00 §0.1 规则 3）；
+- **`access` 只看要不要展开 URL 模板**：固定 URL 即使带 `?dataType=` 这类固定查询参数，也是 `static_file`；能不能进存档只由 `backfill` 表达；
+- 不再有 `on_change`：更新时间不规律只影响轮询间隔，用 `schedule` 表达；
+- **`cumulative` 必须声明 `revisions`**：
+
+| `revisions` | 含义 | 处理层 |
+|---|---|---|
+| `possible`（默认） | 旧内容可能被修订 | 每个新版本整份重新解析 + upsert |
+| `none` | 实测确认只追加 | 可以只解析新增部分 |
+
+标 `none` 必须在档案里写明依据；拿不准一律 `possible`，否则会静默丢掉修订。
+
+**`none` 的运行期防线**（给 D04 的约束，RV02 #4.1）：增量解析前先做**前缀断言**——新文件的前 N 行（N = 上一版行数，比较规范化后的内容）必须与上一版一致；不一致 → 告警并自动退回整份解析 + upsert。
 
 ### 3.1 怎么判断
 
 | 维度 | 判断方法 |
 |---|---|
 | shape | 看一行数据描述什么：某时刻的状态 → snapshot；状态的开始 / 结束 → event；某周期的汇总 → statistic；很少变的实体 → reference；一条独立业务记录 → record |
-| publication | 隔一段时间下载两次比较：整体替换 → overwrite；窗口滑动、大部分重叠 → rolling；旧内容不变、末尾追加 → cumulative；必须带参数才能取到不同部分 → partitioned；更新时间不规律 → on_change |
-| access | URL 是否需要参数（包括 `?dataType=` 这类动态接口）：不需要 → static_file；需要 → param_api |
+| publication | 隔一段时间下载两次比较：整体替换 → overwrite；窗口滑动、大部分重叠 → rolling；每次返回全部历史 → cumulative；必须按日期参数才能取到不同部分 → partitioned |
+| revisions（仅 cumulative） | 比较旧内容是否被改过，**两种对比都要做**：① 相邻两天下载的文件（防"临时数次日修订"）；② 跨度较长的两份文件（防远期回溯重算）。都只在末尾追加、旧内容从未变 → none；有变化或无法确认 → possible |
+| access | URL 是否需要按参数展开模板：固定 URL（哪怕带固定查询参数）→ static_file；要按日期等参数生成 → param_api |
 | backfill | 依次判断：存档 `list-file-versions` 能查到版本 → archive；文件本身含全部历史 → self_contained；API 支持查历史参数 → api_window；都不是 → none |
 
-每份数据集档案的"分类"一节必须给出四个取值**和判断依据**。
+每份数据集档案的"分类"一节必须给出四个取值（cumulative 还要给 `revisions`）**和判断依据**。
 
 ---
 
@@ -292,6 +310,7 @@ dataset:
 resources:
   - id: <resource_id>
     ckan_id: <可选>
+    data_dictionary_url: <可选>
     source: <source_id>
     url: <静态 URL>                  # 与 url_template 二选一
     url_template: <带 {param} 的 URL>
@@ -301,10 +320,10 @@ resources:
       - { url: <旧 URL>, valid_to: YYYY-MM-DD }
     variants:
       en: { primary: true }
-      tc: { url: <URL>, labels_only: true }
+      tc: { url: <URL>, labels_only: true, schedule: <可选，默认每周一次> }
     format: csv | json | xml | xlsx | zip
     encoding: utf-8
-    classification: { shape: <…>, publication: <…>, access: <…>, backfill: <…> }
+    classification: { shape: <…>, publication: <…>, access: <…>, backfill: <…>, revisions: <…> }   # revisions 只用于 cumulative
     schedule:
       every: <duration>              # 与 cron 二选一，例如 10m
       cron: "<秒 分 时 日 月 周>"
@@ -324,6 +343,9 @@ resources:
       - { expect_content: csv | json | xml | zip }
       - { json_path: <path>, equals: <value> }
       - { min_size: <bytes> }
+      - { min_records: <int>, records_path: <JSONPath，JSON 用> }   # snapshot 的 CSV 默认 1（D02 §7）
+    request_rejection:               # 只用于 param_api：哪些响应算参数越界（D02 §6.1）
+      - { status: 400, body_contains: "<文本>" }
     schema_versions:
       - { effective_from: YYYY-MM-DD, mapping: mappings/<name>.yaml }
 ```
@@ -333,8 +355,10 @@ resources:
 | 条件 | 必填 | 不允许 |
 |---|---|---|
 | `access: static_file` | `url` | `url_template`、`params` |
-| `access: param_api` | `url`（参数固定的动态接口）或 `url_template` + `params` | — |
+| `access: param_api` | `url_template`、`params`；建议配 `request_rejection` | `url` |
 | `publication: partitioned` | `url_template`、`params`、`schedule.partitions`、`finalize` | — |
+| `publication: cumulative` | `classification.revisions` | — |
+| `publication` 不是 cumulative | — | `classification.revisions` |
 | `backfill: archive` | `backfill.via`、`backfill.earliest` | `backfill.window` |
 | `backfill: api_window` | `backfill.window` | `backfill.via` |
 | `backfill: self_contained / none` | — | `backfill` 的任何子项 |
@@ -378,10 +402,10 @@ JSON 源用路径代替列名、以及各字段转换的执行语义，在 D04 �
     name_tc: <...>
     <其他属性>: <...>                 # 如所属区、坐标
     aliases:
-      - { source: <dataset_id>, value: "<原始值>", valid_from: <可选>, valid_to: <可选> }
+      - { dataset: <dataset_id>, value: "<原始值>", valid_from: <可选>, valid_to: <可选> }
 ```
 
-**解析规则**：`(source, value, 观测日期)` → 唯一实体。找不到或命中多个，都**隔离并告警，不猜**。
+**解析规则**：`(dataset, value, 观测日期)` → 唯一实体。找不到或命中多个，都**隔离并告警，不猜**。
 
 ### 8.3 实体变化怎么建模
 
@@ -414,7 +438,7 @@ catalog.resource          资源（含 classification、schedule、backfill 的 
 catalog.resource_url_hist URL 变更历史
 catalog.schema_version    schema 版本 → 映射文件 + 指纹
 catalog.ref_entity        参考实体（口岸、气象站…）
-catalog.ref_alias         别名（source, value, valid_from, valid_to → entity）
+catalog.ref_alias         别名（dataset, value, valid_from, valid_to → entity）
 catalog.coverage          覆盖范围（运行时维护）
 catalog.meta_sync_log     元数据同步记录
 catalog.config_revision   每次从 Git 加载的版本（commit、哈希、时间）
@@ -445,3 +469,5 @@ catalog.config_revision   每次从 Git 加载的版本（commit、哈希、时�
 | v0.4 | 2026-12-11 | D01-Q1 定稿（落马洲→皇岗为同一口岸 + 启用事件）；§7.3 天气轮询改为 10 分钟；§8.2 气象站表暂缓，D01-Q4 延后 |
 | v0.5 | 2026-12-11 | 文首加注：数据集专属章节待迁移（D00 §0.2），内容未改 |
 | v0.6 | 2026-12-11 | 迁出数据集专属内容（D00 §0.2）：§1 改为档案与 ID 规则；§2 允许一个平台数据集聚合多个 CKAN 数据集；§3.1 改为分类判断方法；§6.1 / §7 改为通用骨架和字段约束；§8 改为通用参考数据规则；§10 迁出 Q1～Q4 |
+| v0.7 | 2026-12-14 | RV01：§2.3 非主变体调度、无变体填 `default`；§3 shape 只描述源数据、`partitioned` 限定为按时间分区、`access` 只看模板、去掉 `on_change`、`cumulative` 新增 `revisions`；§3.1 判断方法同步；§7.2 补 `data_dictionary_url`、`revisions`、`min_records`、变体 schedule，约束表同步；§8.2 别名字段 `source` 改名 `dataset` |
+| v0.8 | 2026-12-14 | RV02：§2.3 删除"新 schema 时抓非主变体"，改为每周 + 手动触发；§3.1 `revisions: none` 需相邻两天和长跨度两种对比，新增前缀断言约束；§7.2 新增 `records_path`、`request_rejection`；§9 `ref_alias` 字段改为 `dataset` |

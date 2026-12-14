@@ -1,0 +1,231 @@
+# RV02 复审输出
+
+- 评审对象：D03 v0.3、D02 v0.8、D01 v0.7、D00 v0.10、`docs/datasets/` 4 份档案 v0.2（并对照核查 `docs/reference/control_points.md` 与 `docs/reviews/RV01-design-review.md`）
+- 样本核验：已使用本机 `samples/` 真实样本核验（ZIP 条目序、目录条目、字典文件名格式、68 字节空 CSV、航班响应分块）
+
+---
+
+## 一、针对 §3 重点问题的逐题结论
+
+### §3.1 D03 §4 版本时间线
+1. **任意到达顺序下 4 条规则是否都保持不变式？**
+   **否，可以构造出直接破坏不变式的反例**（详见下文 `1.1`、`1.2`）。根源在于：① 允许不同 `change_hash` 的版本拥有相同的 `first_seen_at`，并用代表"插入时间"的 UUIDv7 `file_id` 决定因果顺序；② `t == p.last_seen_at` 且内容不同时直接走了规则 4，导致后续拆分生成 `p′` 时和已有后继同秒撞车、把 `p′` 排到了异值版本之后并贴到同名后继旁边。若消除同 `first_seen_at` 碰撞（或对 `t == p.first_seen_at` / `t == p.last_seen_at` 给出严格处理），其余严格递增/严格插空场景下不变式成立。
+2. **同一批内容以不同顺序落地，最终时间线是否一致（顺序无关性）？**
+   **不完全一致，分两类**：
+   - **可接受的元数据差异**：同一个有效区间由 `live` 先到再被 `archive` 向前延伸，还是由 `archive` 先到再被 `live` 看到，最终 `[first_seen_at, last_seen_at]` 和 `change_hash` 一致，只是 `version_time`、`location_kind`（`blob` vs `bundle_member`）不同，这是设计预期内且可接受的。
+   - **不可接受的数据丢失差异（详见 `1.3`、`1.4`）**：若多次拆分或由纯存档构成的区间被后到内容拆分，因 `p′` 未继承 `raw.sighting` 且纯存档不记入 `raw.sighting`，不同到达顺序会得到不同的有效区间起点甚至丢失中间已确认点。
+3. **四个边界情况**：
+   - **`t == p.first_seen_at` 且内容不同**：`p.last_seen_at > t` 时触发拆分、`p` 退化为零长度 `[t, t]`，`v` 也落在 `t`；`p.last_seen_at == t` 时可能触发规则 3（让旧 `file_id` 的 `n` 跳到 `p` 前面打破不变式，见 `1.1`）或规则 4（同 `t` 两个版本，导致后续重放同一 `p` 违反幂等性）。
+   - **`t == p.last_seen_at` 且内容不同**：`t < p.last_seen_at` 为假而落入规则 4，导致 `p.last_seen_at == v.first_seen_at`，后续拆分 `p` 时会产生把 `p′` 排到 `v` 后面的反例（见 `1.2`）。
+   - **`first_seen_at` 相同的两个版本**：规则 1 只查"最后一个 `<= t`"，会使重放较早那个版本时匹配不到自身而重复建版，且前一个版本有效区间 `[t, t)` 为空。
+   - **拆分时 `raw.sighting` 找不到确认时间**：找不到 `c₋` 时退回 `p.first_seen_at` 是安全的；找不到 `c₊` 时退回 `原 p.last_seen_at` 并标 `start_uncertain = true` 作为兜底合理，但目前二次拆分必丢 `c₊`（因 `p′` 没继承 `F1` 的 `raw.sighting`，见 `1.3`），且 `c₋ / c₊` 未明文限定严格 `< t` / `> t`（见 `1.4`）。
+4. **"向前延伸"对无内部观测时间资源的影响，D03 §7 说明够不够？**
+   **不够**（见 `1.5`）：① `RawBundleLanded` 载荷里缺 `variant`（和 `partition_key`），D04 无法构造 `VersionKey` 调 `RawStore.versions()`；② 跨日午夜前移动 `first_seen_at`（如从次日 00:05 前移到当日 23:55）时，只按当日 `bundle.time_range` 重读会漏掉或残留次日旧观测；③ 非存档包的 `land()` 若触发规则 3 不发任何事件，下游感知不到。
+5. **`raw.sighting` 不记存档成员，拆分时会不会找错 `c₋ / c₊`？**
+   **会**。纯靠存档补出连续区间、之后再被补插（例如重跑或跨包）拆分时，因 `raw.sighting` 为空会丢掉中间确认点并标 `start_uncertain = true`（若明确接受此保守兜底可不改，但 D03 §5.7 还写着"需要时重读包"，与 §4.4 实际行为矛盾，见 `1.4`）。更大的问题是二次拆分连已记在 `raw.sighting` 里的 live 确认点也会找丢（见 `1.3`）。
+
+### §3.2 D03 §6 存档包
+1. **每 1,000 个成员提交一批，中途失败重放是否真正幂等？已提交批次里的"向前延伸"重放时会不会被重复计数或改坏？**
+   **当前设计下重放会失败或算错**（见 `2.1`）：① 步骤 1 查 `raw.bundle` 没判断 `complete` 状态，中途失败后的半成品包会被直接当成功返回，剩余成员永远丢失；② 已提交批次里的"新版本"与"向前延伸"重放时在规则上都会退化成规则 1（"看到"），虽不会改坏时间线，但会导致 `RawBundleLanded` 里的 `new_versions` 和 `extended` 计数严重偏低（甚至变成 0），且 `raw.bundle_member` 重插会主键冲突。必须增加断点续传游标或基于批状态累加计数。
+2. **`ContentInspector` 边界是否清楚？会不会导致 `rawstore` 间接依赖 `ingest`？**
+   **边界方向正确，不会反向依赖**（`ContentInspector` 属 `rawstore.api` 定义的 SPI，`ingest` 实现并传入，只有 `ingest → rawstore` 单向依赖）。但文档存在两处需补全的衔接点（见 `2.2`）：`rawstore/api/` 清单漏列了 `ContentInspector` 等类型；以及 §6.2 需比对 `url_history` 里的旧文件名，应由 `BundleLandingRequest` 直接把合法文件名集合传进来，避免 `rawstore` 反向耦合 `catalog`。
+
+### §3.3 D02 §6 结果分类与重试
+1. **§6.4 对照是否完整、无歧义？`blocked` 任务什么时候、由谁恢复？**
+   **不完整且存在状态流转矛盾**（见 `3.1`、`3.2`）：① `D02 §2.1` 把 `blocked` 写成"终态"，与 `§6.4` 的"恢复后重新 `pending`"直接矛盾；② `blocked` 把"资源级暂停（401/403/404）"和"源站级暂停（熔断/TLS）"混用同一状态，源站探针恢复时若不区分作用域会误放行仍在 403/404 的资源；③ 缺少积压清理策略（源站 `down` 两天后，`overwrite` 积压的数百个过期 `blocked` 任务不应全量恢复执行），也未定义 `RESOURCE_GONE / ACCESS_DENIED` 人工改配置后的恢复触发机制，且漏了 `list-file-versions` 返回 404 的归类。
+2. **"重试截止 = 下一次计划时间"对 `cron` 类资源怎么算？**
+   **可行**：在生成 `FetchTask` 时直接用 Spring `CronExpression.next(scheduledAt)` 算出 `deadline_at`（如 `09:30` 的下一轮是 `10:30`，`12:30` 的下一轮是次日 `09:30`），不以"当前失败时刻"推算就不会错。需补充：发现 `next_attempt_at >= deadline_at` 时当场标 `superseded` 而不空等；明确区分 `partitioned` 日常轮询（按 `cron` 24h）与一次性补数任务（`deadline_at = null`）（见 `3.3`）。
+3. **熔断"10 分钟内至少 5 次"对低频源站是否意味着永远进不了 `degraded`？是否可以接受？**
+   **确实永远进不了 `degraded`，但完全可以接受**（见 `3.4`）。`immd / censtatd / datagovhk_ckan` 本身并发上限就是 1、轮询间隔 1 小时～1 天，`degraded` 的"降并发、拉长间隔"对它们毫无意义；且一旦源站真挂，依靠退避重试（单任务最多 1+6=7 次请求），`immd / censtatd` 在当天 1～2 轮内就会触发"连续 10 次失败 → `down`"。唯一需补的是：**`degraded` 恢复回 `healthy` 的退出条件未定义**（如 `aahk` 仅在 06:00 突发 12 次请求进 `degraded` 后，第二天如何退出）。
+
+### §3.4 D01 §3 分类调整
+1. **`access` 改为只看模板展开后，`static_file` 是否还能准确表达与存档的关系？**
+   **能**。`access` 只管 live 走 `HttpFileConnector` 还是 `ParamApiConnector`，`backfill: archive` 独立决定是否走 `ArchiveConnector`，在 `hko.regional_weather.visibility` 和 `censtatd.visitor` 上已验证解耦无歧义；且固定查询参数 URL 返回 404/410 走 `RESOURCE_GONE` 也合理（仅 D00 §5.1 漏了同期文字更新，见 `4.3`）。
+2. **`revisions: none / possible` 的判断方法是否可操作？**
+   **基础可用，但缺少“短期临时数对比”要求与运行期防线**（见 `4.1`）：① 只对比远期存档和当前文件无法排除“最近 1～2 天临时数次日才修订”的常见做法，应要求同时对比至少相邻两天的新文件；② 若 D04 按 `none` 只读末尾新增行而不做前序校验，上游一旦破例修订或改排序就会静默漏改，D01 应约定运行期前序校验或行数回退时的安全降级。
+
+---
+
+## 二、评审意见清单
+
+### 1.1  `first_seen_at` 允许相同且用 `file_id` 排序，在规则 3 下可构造打破不变式的反例
+- 位置：D03 §4.1、§4.2、§4.5
+- 级别：必须改
+- 依据：D03 §4.1 规定时间线按 `(first_seen_at, file_id)` 排序，其中 `file_id` 是 UUIDv7（反映创建顺序而非时间线逻辑顺序）。构造序列（均用合法到达顺序）：
+  1. `(10:19, B)` 落地 → `v2(first=10:19, file_id=id_1, B)`
+  2. `(10:09, A)` 落地 → `v1(first=10:09, file_id=id_2, A)`（`id_2 > id_1`）
+  3. `(10:08, B)` 落地 → `v0(first=10:08, file_id=id_3, B)`（`id_3 > id_2`）
+  此时时间线 `v0(B) → v1(A) → v2(B)` 满足不变式。
+  4. 接着 `(t=10:09, h=B)` 落地（如存档同一分钟 `HHmm` 内发生两次变化、或某版本与另一渠道同秒到达）：`p` 为 `v1(10:09, A)`，`n` 为 `v2(10:19, B)`。规则 1、2 不命中，规则 3 命中并把 `v2.first_seen_at` 改为 `10:09`。按 `(first_seen_at, file_id)` 重排后，因 `id_1 < id_2`，`v2` 越过 `v1` 排到 `v0` 旁边：`v0(10:08, B) → v2(10:09, B) → v1(10:09, A)`，**相邻两个 B 直接破坏不变式**。
+  此外，若同 `first_seen_at` 存在 `A` 和 `B` 两个版本，之后重放 `(t=10:09, A)`，因 `p` 取 `<= t` 的最后一个版本 `B`，规则 1 不命中而走规则 4 再建一个 `A`，**破坏落地幂等性**。
+- 建议：不允许活跃版本（`redundant = false`）出现相同的 `first_seen_at`（在 `raw.file` 上建部分唯一索引 `UNIQUE (resource_id, variant, partition_key, first_seen_at) WHERE redundant = false`）：
+  - 规则 3 向前延伸时，条件从 `n.change_hash == h` 收紧为或处理 `t == p.first_seen_at`：若 `t == p.first_seen_at` 且 `h != p.change_hash` 且 `p.last_seen_at == t`，不应允许两个版本共享同一 `first_seen_at`（要么给微秒/序号偏移，要么按固定优先级如 `archive` 优先或后者替换/合并、不靠写入顺序 `file_id` 定先后）。最简洁的做法是：**`first_seen_at` 碰撞时（仅可能出现在分钟级精度的存档或重放），若不能覆盖，用独立于插入时间的序号或禁止 `t == p.first_seen_at` 时走规则 3 越过 `p`**（例如规则 3 要求 `n.first_seen_at > t` 且若 `t == p.first_seen_at` 则不可把 `n` 移到 `p` 的时刻）。
+
+### 1.2  `t == p.last_seen_at` 且内容不同时直接新建版本，后续拆分会导致 `p′` 顺序颠倒并打破不变式
+- 位置：D03 §4.2 规则 2、§4.4 拆分
+- 级别：必须改
+- 依据：D03 §4.2 规则 2 条件为 `t < p.last_seen_at`（严格小于）。构造完全正常的时序（`live` 与 `archive` 同分钟命中）：
+  1. `live(10:09, A)` 落地 → `v1(10:09..10:09, id_1, A)`
+  2. `live(10:29, A)` 落地 → `v1(10:09..10:29, id_1, A)`（`raw.sighting` 记 `(id_1, 10:29)`）
+  3. `(10:29, B)` 落地 → 规则 2 `10:29 < 10:29` 为假，走规则 4 建 `v2(10:29..10:29, id_2, B)`
+  4. `(10:35, A)` 落地 → 规则 4 建 `v3(10:35..10:35, id_3, A)`
+  5. 补数 `(10:20, C)` 落地 → 命中规则 2 拆分 `v1`：`c₊ = 10:29`，新建 `v4(10:20, id_4, C)` 和 `p′(10:29..10:29, id_5, A)`。
+  因 `id_5 > id_2`，排序变为 `v1(A) → v4(C) → v2(10:29, id_2, B) → p′(10:29, id_5, A) → v3(10:35, A)`。**`p′(A)` 不仅因果颠倒跑到了 `v2(B)` 后面，还直接贴到 `v3(A)` 旁边打破了不变式**；同时 `v1.last_seen_at == v2.first_seen_at == 10:29` 本身也使区间语义自相矛盾。
+- 建议：维持严格不变式 `p.last_seen_at < next.first_seen_at`（除退化同分钟情况外）：当 `t == p.last_seen_at` 且 `h != p.change_hash` 时，不能直接与 `p.last_seen_at` 重叠建版——若 `p` 存在更早的确认时间 `c₋ < t`，应同样触发拆分（把 `p.last_seen_at` 截断回 `c₋`，抛弃 `t` 处有冲突的旧确认、因为 `t` 时刻实际已变成 `h`）；若 `p.first_seen_at == p.last_seen_at == t`，按 `1.1` 的同刻碰撞规则处理。并保证拆分新建的 `p′` 必须满足 `p′.first_seen_at < n.first_seen_at`（若 `c₊ >= n.first_seen_at`，说明 `p` 的确认点已无效或碰撞，不能生成越过 `n` 的 `p′`）。
+
+### 1.3  拆分后 `p′` 未继承 `raw.sighting`，导致第二次拆分必然找不到确认时间；且 `p′` 缺少元数据字段定义
+- 位置：D03 §4.4、§5.2、§5.7
+- 级别：必须改
+- 依据：
+  1. D03 §4.4 第 1 步："在 `raw.sighting` 里找 `p` 在 `t` 之前最后一次、之后最早一次的确认时间 `c₋`、`c₊`"；§5.7 表主键为 `(file_id, seen_at)`。当 `p`（`file_id = F1`，含确认点 `10:09, 10:19, 10:29, 10:39`）在 `10:15` 被拆分为 `p(F1)`、`v`、`p′(F2)` 后，`10:19 / 10:29 / 10:39` 三条 `raw.sighting` 记录的 `file_id` 仍指向 `F1`！如果之后在 `10:25` 发生第二次拆分，规则 2 命中的 `p` 是 `F2`，去 `raw.sighting` 按 `F2` 查询会**一条也找不到**，导致 `10:29` 丢失、`F2` 被错截断为 `[10:19, 10:19]`、`p″` 错标 `start_uncertain = true`。
+  2. §4.4 第 4 步只写了 `p′` 引用同一 Blob 和起止时间，没写 `p′` 的 `version_time`、`mode`、`fetched_at`、`archived_at`、`request_url`、`headers` 等 `raw.file` 非空字段怎么填，以及 `RawFileLanded(p′)` 中的 `mode` / `version_time` 怎么填。
+- 建议：
+  1. 拆分时把 `raw.sighting` 中 `file_id = p.file_id` 且 `seen_at >= c₊`（即落在 `[p′.first_seen_at, p′.last_seen_at]` 内）的记录同步迁移到 `p′.file_id`（或者改用 `(version_key, seen_at)` 作为 `raw.sighting` 主键并存 `change_hash`，彻底脱离 `file_id` 变更）。
+  2. 明确 `p′` 继承原 `p` 的 `mode`、`fetched_at`、`archived_at`、`request_url` 等元信息，`version_time` 取 `p′.first_seen_at`（或继承原 `p` 并注明）。
+
+### 1.4  拆分时 `c₋ / c₊` 的开闭区间未界定，且 §5.7“需要时重读包”与 §4.4 实际不重读矛盾
+- 位置：D03 §4.4、§5.7
+- 级别：建议改
+- 依据：
+  1. D03 §4.4 第 1 步写“在 `t` 之前最后一次、之后最早一次”，未注明是否严格 `< t` / `> t`。若 `live` 在 `10:15:00` 看到 `p`（写 `sighting` `10:15`），而 `archive` 在 `10:15` 抓到了新内容 `x`（`t == 10:15`），若用 `>= t` 取 `c₊` 会得 `c₊ = t`，造成 `p′` 与 `v` 同 `first_seen_at`。
+  2. D03 §5.7 第 228 行写“存档包里的重复成员不逐条记，**需要时重读包**”，但 D03 §4.4 拆分时直接用 `raw.sighting` 查不到就标 `start_uncertain = true`，并没有任何重读包查找 `c₋ / c₊` 的流程，两处描述不一致。
+- 建议：
+  1. 明确 `c₋` 为 `seen_at < t`（严格小于），`c₊` 为 `seen_at > t`（严格大于）。
+  2. 若 V1 决定不重读包、直接以 `start_uncertain = true` 兜底（对个人项目很务实），把 §5.7 改为“V1 不重读包，找不到确认时间时由 §4.4 兜底并标 `start_uncertain = true`；重读包留作以后按需增强”，消除自相矛盾。
+
+### 1.5  “向前延伸”的下游同步说明在跨日区间、`RawBundleLanded` 载荷和非包 `land()` 三处不完整
+- 位置：D03 §4.2 规则 3、§7、§9
+- 级别：必须改
+- 依据：
+  1. D03 §7 第 286 行：“向前延伸不发事件。内容里没有观测时间、要靠版本区间定时间的资源，处理层收到 `RawBundleLanded` 后按其 `time_range` 重读时间线”。但 §7 下方给出的 `RawBundleLanded` JSON 载荷**没有 `variant`（和 `partition_key`）字段**，处理层拿到事件后拼不出 `VersionKey(resource_id, variant, partition_key)` 去调 `RawStore.versions()`。
+  2. 若版本 `B` 原本在次日 `00:05` 被 live 抓到并已生成次日观测，后来昨日日包（`time_range` 为昨日 `00:00..23:59`）把 `B.first_seen_at` 前移到昨日 `23:55`：只按 `bundle.time_range`（昨日）重读或只从 `new_versions` 重算，可能留下次日 `00:05` 对应的旧观测（如果 D04 用 `first_seen_at` 生成观测时间戳）或未重算跨日部分。
+  3. 万一在非存档包路径（如手动补数/重放调用 `RawStore.land()`）触发了规则 3（向前延伸），因为既不发 `RawFileLanded` 也没有 `RawBundleLanded`，下游会永久错过这次区间变更。
+- 建议：
+  1. `RawBundleLanded` 补上 `variant`（与 `partition_key`）字段。
+  2. 明确 D03 §7：对无内部观测时间的资源，重读范围需覆盖“包 `time_range` 起点至其后第一个不受影响的稳定版本时间”（或由 `RawBundleLanded` 附带 `affected_from` / `affected_to` 区间，记录所有受 `new_versions` 与 `extended` 影响的 `[新起点, 原起点]` 跨度）。
+  3. 明确 `land()`（非 `landBundle`）路径如果触发了向前延伸，应允许可选发送一个轻量区间更新事件（或在 §4.2 注明若仅 `archive` 允许向前延伸、其他模式不触发或也发事件）。
+
+---
+
+### 2.1  存档包分 1,000 条提交在崩溃重放时非幂等：半成品包会被步骤 1 跳过，且重放时计数与成员插入会出错
+- 位置：D03 §5.3、§5.4、§6.1
+- 级别：必须改
+- 依据：
+  1. D03 §6.1 步骤 1 写“计算整包 `sha256`；同一资源已有同哈希的包 → 直接返回已有结果（幂等）”，而文末又写“每 1,000 个成员提交一批，最后一批完成时把包标为 `complete`”。若第 1 批提交后崩溃，`raw.bundle` 里已经存在 `(resource_id, sha256)` 记录但未 `complete`；重放走到步骤 1 若不检查状态为 `complete`，会直接当作已成功返回，导致后面几千上万个成员永久丢失且永不发 `RawBundleLanded`；若进入步骤 2 直接插入 `raw.bundle` 又会与已有行主键/唯一键冲突。
+  2. 假设第 1 批（`0..999`）正常提交后崩溃重放：重放再遍历 `0..999` 时，① 当初在规则 4 新建的版本（`NEW_CONTENT`）和在规则 3 向前延伸的版本（`extended`），此刻 `first_seen_at` 已落库，重放会全部命中规则 1（`UNCHANGED` 看到）！时间线虽然没坏，但**重新统计出来的 `new_versions` 和 `extended` 计数会全部丢失（变成 0）**，导致发出的 `RawBundleLanded` 漏报第 1 批的新版本；② 重放插入 `raw.bundle_member` 会与第 1 批已提交记录发生主键冲突；③ 分批释放 `pg_advisory_xact_lock` 期间，不完整的成员可能被并发的 `versions()` 查询看到。
+- 建议：
+  1. `raw.bundle` 显式增加 `status`（`landing / complete`）和 `last_committed_seq`（已提交的有序成员序号）；步骤 1 仅在 `status == 'complete'` 时直接返回，若为 `landing` 则复用该 `bundle_id` 续跑。
+  2. 因成员排序 `(archived_at, member_path)` 是完全确定的，重放时直接跳过 `seq <= last_committed_seq` 的成员，只从断点下一批开始处理（或全量重放时 `raw.bundle_member` 用 `ON CONFLICT DO NOTHING` 并从已落库的 `raw.bundle_member` + 每批累加字段恢复 `counts`）。同时建议 `RawStore.versions()` 只返回或提醒关注未完成包，避免读取半成品。
+
+### 2.2  `ContentInspector` 方向正确，但接口清单与 `url_history` 传入方式需补全以守住模块边界
+- 位置：D03 §6.1、§6.2、§9、§14；D02 §13
+- 级别：建议改
+- 依据：
+  - `ContentInspector` 作为接口放在 `rawstore/api/`，由 `ingest` 实现后作为回调传给 `rawstore.landBundle()`，依赖方向严格是 `ingest → rawstore`，不违反 Spring Modulith 边界。
+  - 但存在两处小缺漏：① [D03 §14](file:///home/cjpan/projects/City-Pulse-ISP/docs/D03-raw-layer.md#L451) `rawstore/api/` 文件列表里漏了 `ContentInspector`、`LandingRequest`、`BundleLandingRequest`；② [D03 §6.2](file:///home/cjpan/projects/City-Pulse-ISP/docs/D03-raw-layer.md#L261) 需要判断包内原文件名是否等于资源 URL 或 `url_history` 中的旧 URL 文件名——如果 `rawstore` 自己去读 `catalog`，会让 `rawstore` 多一条对 `catalog` 的依赖。
+- 建议：
+  1. 在 `D03 §14` 的 `rawstore/api/` 清单中补齐 `ContentInspector`、`LandingRequest`、`BundleLandingRequest`；
+  2. 在 `BundleLandingRequest` 中由 `ingest` 直接传入 `Set<String> expectedFilenames`（由当前 URL 和 `url_history` 提取），使 `rawstore` 完全不依赖 `catalog` 模块；
+  3. 同步明确 `D03 §9` 的 `forEachNewMember` 在 `S3BlobStore` 下同样需先落盘临时文件再用 `ZipFile` 按 `(archived_at, member_path)` 顺序遍历（目前只写了 `landBundle`），以及 `raw.bundle_member.archived_at` 对 `dictionary`（如实测样本 `2021-05-19-data-dictionary.pdf` 无 `HHmm`）和 `unknown` 允许为空或零点。
+
+---
+
+### 3.1  `D02 §2.1` 把 `blocked` 标为“终态”与 §6.4 矛盾，且 `blocked` 混用资源级与源站级会导致误恢复
+- 位置：D02 §2.1、§6.3、§6.4
+- 级别：必须改
+- 依据：
+  1. [D02 §2.1](file:///home/cjpan/projects/City-Pulse-ISP/docs/D02-ingestion.md#L78) 写 `终态：succeeded / unchanged / skipped / superseded / quarantined / blocked / dead`，但 [D02 §6.4](file:///home/cjpan/projects/City-Pulse-ISP/docs/D02-ingestion.md#L252-L254) 明确写了 `blocked` 在恢复后会“重新 `pending`”。它不是终态而是**挂起态（paused/blocked）**。
+  2. §6.4 把 `RESOURCE_GONE / ACCESS_DENIED`（资源级暂停）和 `CONFIG_ERROR / 源站 down`（源站级暂停）全部标成同一个 `blocked`。而 §6.3 写“探针成功 → `healthy`，`blocked` 的任务重新进入 `pending`”——如果某资源 `R1` 因 403/404 被资源级 `blocked`，之后同源站发生一次瞬时 `down` 并在 15 分钟后探针恢复，`healthy` 时会把 `R1` 的资源级 `blocked` 任务**一起误放行**。
+  3. §6.4 未说明：**当源站已处于 `down`（或资源已暂停）时，调度器生成或执行器看到的任务直接进 `blocked` 还是不生成**？如果继续每 10 分钟生成一次 `blocked` 任务，停机两天积压 288 个 `overwrite` 任务，恢复时全部改回 `pending` 会瞬间并发重放毫无意义的旧轮次。
+- 建议：
+  1. 将 `D02 §2.1` 中的 `blocked` 从“终态”移出，单独列为“挂起态”。
+  2. 区分挂起原因（例如 `blocked_reason = SOURCE_DOWN / RESOURCE_PAUSED`，或分 `SOURCE_BLOCKED` / `RESOURCE_BLOCKED`），探针恢复只释放 `SOURCE_DOWN` 的任务。
+  3. 源站 `down` 或资源暂停期间：对 `overwrite / cumulative` 类资源，恢复时只保留/恢复最新一个未过期的任务，其余标 `superseded`（或停机期间调度器停止生成常规任务）；只有 `partitioned` / `archive` 才恢复全部挂起任务。
+
+### 3.2  `RESOURCE_GONE / ACCESS_DENIED` 的人工恢复流程与 `list-file-versions` 404 分类未明确
+- 位置：D02 §6.1、§6.4、§9.1
+- 级别：建议改
+- 依据：
+  1. `RESOURCE_GONE`（URL 改版 404/410）后，旧 `blocked` 任务里如果固化了 `request_url`，在人修改 `datasets/<id>/dataset.yaml` 更新 `url` 并重启应用后，谁来解除资源暂停？重放旧 `FetchTask` 时 URL 是取任务快照还是按最新 `ResourceConfig` 重新生成？目前文档未说明。
+  2. `D02 §6.1` 对 `ArchiveConnector` 只规定了 `get-file` 404 算 `TRANSIENT_ERROR`、`list-file-versions` 空列表算 `UNCHANGED`；如果 `list-file-versions` 接口本身返回 404/410（例如存档 API 路径变更或 URL 编码出错），按字面会因为既不属于 `static_file` 也不属于 `param_api` 而漏出分类表；同理 `param_api`（如 `aahk.flight`）万一遇到整套接口下线返回 404/410（样本中日期越界返回的是 400），也不应永远静默标 `skipped`。
+- 建议：
+  1. 补充说明：每次启动配置同步检测到资源的 `url` / `source` 等关键配置哈希变更时，自动解除该资源的暂停状态（或通过 `IngestFacade` 提供显式恢复接口），对 `static_file` 取消旧 `blocked` 任务、由下一轮（或立即生成一条新任务）用新 URL 抓取。
+  2. 明确 `ArchiveConnector` 调 `list-file-versions` 返回 404 属于接口异常（告警并走有限重试或暂停归档作业，不静默忽略）；`param_api` 的 `REQUEST_REJECTED` 严格限制在已知参数报错（如 400，或错误体可识别），对意外 404/410 至少记告警。
+
+### 3.3  `cron` 类资源重试截止时间计算规则与 `partitioned` 任务描述需再精准化
+- 位置：D02 §6.2
+- 级别：建议改
+- 依据：[D02 §6.2](file:///home/cjpan/projects/City-Pulse-ISP/docs/D02-ingestion.md#L225) 写“重试最晚不超过该资源下一次计划执行的时间……补数、分区回溯这类没有下一轮的任务不受此限”。若实现时在每次失败后按“当前时刻 `now`”去算 `cron` 下一次时间，当任务拖过计划点时算出的会是再下一轮时间；此外“分区回溯”在 `aahk.flight` 上分为日常 `cron`（D-3..D-1 每天 06:00 有下一轮，间隔 24 小时远大于 31.5 分钟）和首次补数（D-91..D-1 一次性无下一轮），两类表述混在一起容易误解。
+- 建议：明确 `deadline_at` 在调度器生成 `FetchTask` 时按本次计划触发时间 `scheduled_at` 一次性算好写入任务表（固定间隔为 `scheduled_at + every`，`cron` 用 `CronExpression.next(scheduled_at)`；无周期性下一轮的补数作业置为 `null`）；执行器计算退避后若 `next_attempt_at >= deadline_at`，直接将该任务标为 `superseded`，不再等待到期再轮询标记。
+
+### 3.4  熔断 `degraded` 缺乏退出条件与极低频场景的补充说明
+- 位置：D02 §6.3
+- 级别：建议改
+- 依据：[D02 §6.3](file:///home/cjpan/projects/City-Pulse-ISP/docs/D02-ingestion.md#L236) 定义了进入 `degraded` 的条件（10 分钟内至少 5 次且失败率 > 50%），但**没有定义如何从 `degraded` 恢复回 `healthy`**。以 `aahk` 为例，每天仅在 06:00 连续发 12 次请求；若某天 06:00 触发 `degraded`，接下来 24 小时没有任何请求，如果不定义基于时间冷却或连续成功次数的退出条件，到第二天 06:00 它仍卡在 `degraded`。
+- 建议：补充 `degraded → healthy` 恢复规则（例如：冷却满 10 分钟且连续 N 次成功，或者仅当最近窗口内满足样本数且失败率降回阈值以下、加上静默冷却期满自动试探恢复 `healthy`）。
+
+---
+
+### 4.1  `revisions: none` 缺少“短期邻日核对”和“D04 运行期前缀校验防线”
+- 位置：D01 §3.1
+- 级别：建议改
+- 依据：[D01 §3.1](file:///home/cjpan/projects/City-Pulse-ISP/docs/D01-dataset-registry.md#L189) 写“比较不同时间下载的文件里的旧内容：只在末尾追加、旧内容从未变 → none”。但开放数据常见“最近 1～2 天是临时数，次日微调后才定型”，若仅对比远期存档和当前文件容易漏判短期修订；此外，上游未来某天打破约定修改了中间某行（或改变排序、去掉尾随逗号），若处理层盲目按行号偏移跳过，就会静默丢失修订或错位。
+- 建议：
+  1. D01 §3.1 补充判断要求：必须同时验证**相邻两天**的文件（确认近期数据未修订）和**跨较长历史**的文件（确认无远期回溯重算）；
+  2. 在 D01 §3（给 D04 立约束）注明：`revisions: none` 的增量跳过必须做**运行期前缀断言**（校验新文件的前 `prev_row_count` 行或前段字节规范化摘要与上一版一致；不一致则告警并自动退回全量解析 + upsert）。
+
+### 4.2  `D02` 遗漏了 `FetchTask` / 输出字段中的 `variant`，以及“新 schema 触发抓非主变体”的跨模块链路
+- 位置：D01 §2.3；D02 §2.1、§10、§11.1
+- 级别：必须改
+- 依据：RV01 #1.5b 在 D01 v0.7 和 D03 v0.3 已经落地，但在 D02 v0.8 遗漏了配套同步：
+  1. [D02 §2.1](file:///home/cjpan/projects/City-Pulse-ISP/docs/D02-ingestion.md#L71-L80) `FetchTask` 的字段和 `idempotency_key` 只有 `resource_id / mode / partition_key`，**没有 `variant`**（无法区分同一资源的 `en` 和 `tc` 任务，见 `immd.daily_passenger` 每周抓一次 `tc`）；[D02 §11.1](file:///home/cjpan/projects/City-Pulse-ISP/docs/D02-ingestion.md#L362) 交给原始层的字段同样漏了 `variant`。
+  2. [D01 §2.3](file:///home/cjpan/projects/City-Pulse-ISP/docs/D01-dataset-registry.md#L121) 规定“主变体出现新 schema 版本时再抓一次非主变体”，但 [D02 §0](file:///home/cjpan/projects/City-Pulse-ISP/docs/D02-ingestion.md#L24) 明确 `ingest` 不识别 schema 版本（是 `process` 的职责），目前 D00～D03 都没有定义 `process` 怎么通知 `ingest` 去补抓非主变体。
+- 建议：
+  1. `D02 §2.1` `FetchTask`、`idempotency_key` 与 `D02 §11.1` 补上 `variant`（默认 `default`）；
+  2. 明确“主变体发现新 schema 版本时抓非主变体”的衔接机制（例如 `process` 在孤立/识别到新 schema 并人工更新配置后随重启全量跑，或发 `SchemaVersionChanged` 事件 / 调 `IngestFacade` 触发一次非主变体抓取；V1 更简单的是每周一次 + 人工改配置启用新版本时触发）。
+
+### 4.3  RV01 #5.3 别名字段改名漏改两处；`D00 §5.1` 与 `D02 §7` 小处需同步
+- 位置：D01 §9；`docs/reference/control_points.md`；D00 §5.1；D02 §7
+- 级别：建议改
+- 依据：
+  1. RV01 #5.3 决定别名里的 `source` 改名为 `dataset`，[D01 §8.2](file:///home/cjpan/projects/City-Pulse-ISP/docs/D01-dataset-registry.md#L401) 已改，但 [D01 §9](file:///home/cjpan/projects/City-Pulse-ISP/docs/D01-dataset-registry.md#L437) `catalog.ref_alias` 仍写 `（source, value, valid_from, valid_to → entity）`，[control_points.md](file:///home/cjpan/projects/City-Pulse-ISP/docs/reference/control_points.md#L22-L34) 草案也仍全部写着 `source:`。
+  2. [D00 §5.1](file:///home/cjpan/projects/City-Pulse-ISP/docs/D00-architecture-overview.md#L243) `HttpFileConnector` 仍写“静态文件”，与 D02 v0.8 §1.2（“固定 URL（包括查询参数固定的动态接口）”）未同步。
+  3. [D02 §7](file:///home/cjpan/projects/City-Pulse-ISP/docs/D02-ingestion.md#L267) `min_records` 对 CSV 的空行过滤（例如含 UTF-8 BOM + 表头 + 末尾空行时不能误判有 1 条记录）与对 JSON（统计哪个节点下的数组条数）未作界定。
+- 建议：同步修正 `D01 §9` 与 `control_points.md` 中的 `source → dataset`；同步 `D00 §5.1` 描述；在 `D02 §7` 补充 `min_records` 统计 CSV 时跳过空行、用于 JSON 时需配合路径或仅针对根数组（无路径则只校非空）。
+
+---
+
+## 三、RV01 落实情况
+
+逐条对照 `docs/reviews/RV01-design-review.md`：
+
+| RV01 编号 | 落实情况 | 核对说明 |
+|---|---|---|
+| `#1.1` | **已落实** | D01 §3、§3.1 与 D02 §5.1、§5.3 均已明确 `partitioned` 为“按时间分区、会收敛定稿”，暂不拆轴。 |
+| `#1.2` | **已落实** | D01 §3、§3.1、§7.2 已新增 `revisions: none / possible` 及约束；`censtatd.visitor` 已标 `possible`，`immd.daily_passenger` 已标 `none` 并写依据。 |
+| `#1.3` | **已落实** | D01 §3 已删除 `on_change`；D02 §2.2 已补 `rolling` 水位线，§5.1 已去掉 `on_change` 并补充 `rolling` 语义说明。 |
+| `#1.4` | **已落实** | D00 §4.2、D01 §3 已明确 `shape` 只描述源数据本身，“快照 → 事件”划归 D04 算子。 |
+| `#1.5a` | **已落实** | D01 §3、§3.1、§7.2、D02 §1.2 及 `hko.regional_weather`（能见度）、`censtatd.visitor` 已同步改为 `static_file`。（注：D00 §5.1 文字尚未同步为“固定 URL”，不影响结构） |
+| `#1.5b` | **落实有误** | D01 §2.3 / §7.2、D03 §2 / §5.2 / §8.2、`immd.daily_passenger` 已补齐非主变体调度和 `default` 规则；但 **D02 v0.8 漏改**（`FetchTask` 与 §11.1 缺 `variant` 字段，也未说明 `process` 如何通知 `ingest` 在新 schema 时抓非主变体，见意见 `4.2`）。 |
+| `#2.1a` | **已落实** | D02 §6.1、§6.4、§12 已新增 `RESOURCE_GONE` 及处理动作。 |
+| `#2.1b` | **已落实** | D02 §6.1 已将 408 归入 `TRANSIENT_ERROR`。 |
+| `#2.1c` | **已落实** | D02 §6.1 与 §9.1 已写明 `list-file-versions` 空列表按 `UNCHANGED`、`get-file` 对已返回时间戳 404 按 `TRANSIENT_ERROR` 处理。 |
+| `#2.2` | **已落实** | D02 §2.1、§6.2、§6.4 已加入重试截止（`superseded`）和执行前停止条件检查（`skipped`）。 |
+| `#2.3` | **已落实** | D02 §6.3 已限定仅 `TRANSIENT_ERROR` 与 `CONFIG_ERROR` 计入熔断、加了 10 分钟至少 5 次门槛，并改用专用探针。 |
+| `#2.4` | **已落实** | D02 §2.1 与 §6.4 已补充 `quarantined / blocked / superseded` 及完整对照表（但 `blocked` 在 §2.1 仍被误标为终态，见意见 `3.1`）。 |
+| `#3.1` | **已落实** | D03 §4.2 已明确查找 `p`、`n` 均只看 `redundant = false`。 |
+| `#3.2` | **已落实** | D03 §2、§4、§5.2、§5.5、§7、D02 §3 / §6.1、`hko.regional_weather` 已完整落入“向前延伸”规则。 |
+| `#3.3` | **已落实** | D03 §4.2、§4.4、§5.2、§5.7、§7、§16 已新增拆分规则、`raw.sighting`、`start_uncertain` 及 `D03-Q5`（存在二次拆分 `raw.sighting` 归属问题，见意见 `1.3`）。 |
+| `#3.4` | **已落实** | D03 §4.1 / §4.5 已落定 `(first_seen_at, file_id)` 排序与 SHA-256 前 8 字节 64 位锁键。 |
+| `#3.5` | **已落实** | D03 §6.1、§14 与 D02 §9.2 已落定本地文件 `ZipFile` 按 `(archived_at, member_path)` 读取（建议 §9 `forEachNewMember` 也补充同约束，见意见 `2.2`）。 |
+| `#3.6` | **已落实** | D02 §3.2、§11.1、§13 与 D03 §0、§3、§6.1、§9 已完成 `change_hash` 与 `ContentInspector` 的职责转移。 |
+| `#4.1` | **已落实** | D03 §5.4、§6.2、D02 §9.2、`hko.regional_weather` 已补充跳过目录条目。 |
+| `#4.2` | **已落实** | D03 §6.2、D02 §9.2、`hko.regional_weather` 已补充兼容 `YYYY-MM-DD-data-dictionary.pdf`。 |
+| `#4.3` | **已落实** | D01 §7.2、D02 §6.1 / §7、D03 §5.3 / §5.4 / §6.1 / §7、`hko.regional_weather` 已落定 `min_records`（快照默认 1）与 `kind=invalid` 不进时间线。 |
+| `#4.4` | **已落实** | `aahk.flight` 已修正分块描述，D02 §3.2 与 `aahk.flight` 已补充规范化 JSON 后哈希。 |
+| `#4.5` | **已落实（按约定延后）** | 按 RV01 结论记入后续 D05 处理，不在本轮修改范围内。 |
+| `#4.6` | **已落实** | D02 §9.1 已补充按 `url_history` 有效期分段调用存档 API。 |
+| `#5.1` | **已落实** | D00 §4.2 重复行已删除。 |
+| `#5.2` | **已落实** | D01 §7.2 资源骨架已补上 `data_dictionary_url`。 |
+| `#5.3` | **落实有误** | D01 §8.2 已改为 `dataset`，但 **D01 §9（`catalog.ref_alias`）和 `docs/reference/control_points.md`（§2 全部 3 个口岸别名）仍写着 `source`**，漏改两处（见意见 `4.3`）。 |
+| `#5.4` | **已落实** | D01 §2.3、D03 §2 / §5.2 / §8.2 已统一规定无变体时 `variant` 填 `default`。 |

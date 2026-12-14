@@ -28,6 +28,7 @@ Java 25 · Spring Boot 4.x · Spring Modulith（模块化单体）· Maven · Jd
 - [数据集档案](docs/datasets/README.md)：每个数据集一份（首批 4 个：航班、口岸每日人次、各区天气、旅客统计）
 - [参考数据档案](docs/reference/README.md)：源站、口岸、气象站
 - [R01 首批样本调研](docs/R01-sample-findings.md)：调研原始记录，不回写
+- [RV01 设计评审](docs/reviews/RV01-design-review.md)、[RV02 复审](docs/reviews/RV02-design-review.md)：外部评审意见的逐条核对与处理结果
 
 ### 文档约定
 

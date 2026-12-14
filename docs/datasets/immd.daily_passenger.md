@@ -26,6 +26,7 @@
 |---|---|---|
 | shape | `statistic` 统计 | 按日、口岸、方向汇总的人次 |
 | publication | `cumulative` 累积全量 | 每天重发整个文件；对比存档，相邻两天的文件前者是后者的前缀 |
+| revisions | `none` | 两种对比都满足（D01 §3.1）：① 相邻两天——2021-06 月包里相邻两天的文件，前者是后者的前缀；② 长跨度——2021-06 存档与 2026-12 当前文件逐行对比，0 行被修订。处理层增量解析前仍要做前缀断言 |
 | access | `static_file` | 固定 URL |
 | backfill | `self_contained` | 当前文件包含 2021-01-01 起的全部历史 |
 
@@ -49,7 +50,8 @@
 | 日常 | 每天 09:30～12:30 HKT 每小时一次，拿到新内容后当天停止 | 发布约 09:00，留出延迟余量 |
 | 变化判断 | `If-Modified-Since` + 内容哈希 | 有 Last-Modified，无 ETag |
 | 补数 | 不需要，最新一份即全部历史 | self_contained |
-| 增量处理 | 处理层只解析比上一份多出来的行 | 只追加，无修订 |
+| 增量处理 | 处理层只解析比上一份多出来的行 | `revisions: none`（只追加，无修订） |
+| tc 变体 | 每周一次（D01 §2.3 默认） | 只取中文标签；每次约 3 MB，不需要每天抓 |
 
 ## 5. 映射要点（给 D04）
 
@@ -109,7 +111,7 @@ resources:
       tc: { url: https://www.immd.gov.hk/opendata/hkt/transport/immigration_clearance/statistics_on_daily_passenger_traffic.csv, labels_only: true }
     format: csv
     encoding: utf-8
-    classification: { shape: statistic, publication: cumulative, access: static_file, backfill: self_contained }
+    classification: { shape: statistic, publication: cumulative, access: static_file, backfill: self_contained, revisions: none }
     schedule: { cron: "0 30 9-12 * * *", tz: Asia/Hong_Kong, stop_after_new_content: daily }
     freshness: { expected_interval: 1d }
     validators: [ { expect_content: csv } ]
@@ -129,3 +131,5 @@ resources:
 | 版本 | 日期 | 修改 |
 |---|---|---|
 | v0.1 | 2026-12-11 | 从 R01、D01 v0.5 §3.1 / §7.2 / §7.6 / §8.1、D02 v0.4 §3.1 / §5.2 迁出 |
+| v0.2 | 2026-12-14 | RV01：新增 `revisions: none` 及依据；tc 变体改为每周抓取 |
+| v0.3 | 2026-12-14 | RV02 #4.1：`revisions: none` 的依据按两种对比写明 |

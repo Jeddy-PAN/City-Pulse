@@ -1,0 +1,204 @@
+> 从 README 的阅读顺序开始：D00 → D01 → D02 → D03 → D09，然后看 docs/datasets/。
+  重点审这几处：D01 §3 的四个分类维度、D02 §6 的结果分类和重试、D03 §4
+  的版本时间线去重。后面几层都依赖它们，改起来成本最高。
+  说明这些不在审阅范围内：D04～D08 还没写；R01 是调研存档，按约定不回写;
+  (查看这个项目的早期雏形和文档，分析可行性）
+○ Thought for 52.3s (Flight date blocks exhibit status timestamps spanning multiple calendar days, suggesting depar...)
+● Ran (find . -maxdepth 4 -not -path '*/.*' | sort)
+● Explored 17 files (City-Pulse-ISP/README.md, D00-architecture-overview.md, D01-dataset-registry.md, +14)
+● Ran 7 commands (python3 -c ' import ... ×7) (ctrl+o to expand)
+
+▸ Thought for 1m 51s
+  我按 README 的顺序通读了 D00 → D01 → D02 → D03 → D09 与 docs/datasets/（并核对了
+  docs/reference/），同时实测检查了项目早期雏形 tools/fetch_samples.py 及本地已拉取的 samples/ 真实样本（未审阅
+  D04～D08 与 R01，也未做任何回写修改）。
+  总体结论：这是一个非常克制、工程边界清晰、并且建立在真实样本探查之上的设计。核心架构可行性高，但在“四个分类维度、结
+  果分类与重试、版本时间线去重”以及“样本实测细节与文档假设的对齐”上，存在几处必须先拍板的逻辑漏洞——现在改只是改几段文
+  档，拖到 D04/D05 编码后改动成本会成倍放大。
+  ──────
+  一、重点审阅 1：D01 §3 的四个分类维度
+
+  D01 §3 把资源拆成 shape / publication / access / backfill 四个正交维度，方向非常正确，首批 4
+  个数据集都能落进去。但在正交性与边界上有 5 个隐患：
+  1. publication 把“请求切分方式（partitioned）”和“内容演化方式（overwrite / rolling /
+  cumulative）”混在了一个单选轴里
+      • overwrite / rolling / cumulative 描述的是“同一资源前后两次内容的关系”；而 partitioned
+      描述的是“需要带参数拆片抓”。
+      • 后续如果遇到按站点/区域拆分、但单站点返回 24 小时 rolling 窗口，或按月拆分、当月内每日 cumulative
+      追加的资源，单选枚举就会卡壳。
+      • 此外 D02 §5.3 隐含假设 partitioned 的参数一定是“日期”且会在 after_fetches 次后定稿，D01 §7.2 约束表也把
+      partitioned 强绑定到 schedule.partitions 与 finalize。如果以后出现按静态维度（如地区代码）分片的接口，现有
+      partitioned 规则套不上去。
+      • 建议：在 D01 §3 明确把当前 partitioned 界定为“按时间分片且会收敛定稿”，或者拆出独立属性（如 partitioned:
+      true/false + 单分片演化模式 overwrite/rolling/cumulative）。
+  2. cumulative 未区分“只追加（append-only）”和“带历史修订（revisable）”
+      • docs/datasets/immd.daily_passenger.md:52 和 docs/datasets/censtatd.visitor.md:29-43 都标了 shape: statistic,
+      publication: cumulative, backfill: self_contained。
+      • 但 immd 实测 0 行修订，处理层优化目标是“只解析新增行”；而 censtatd 自身带
+      sd_value（修订/临时数标记），政府统计处数据常会在次月修订前几期数字。如果后续处理层按 cumulative
+      一刀切做“只解析多出来的行”，会静默丢失历史修订。
+      • 建议：在 publication: cumulative 下增加约束字段（例如 append_only: true/false），或明确 cumulative
+      默认全量幂等覆盖、仅在显式声明 append_only: true 时才允许行增量跳过。
+  3. on_change 和 rolling 在采集层缺少配套闭环
+      • on_change（更新不规律）本质上是调度频率特征，不是文件内容结构——一个不规律发布的通告文件依然可能是 overwrite
+      或 cumulative。在 D02 §5.1 里它和 overwrite 几乎无机制差异。
+      • D02 §2.2 水位线表 覆盖了 overwrite / cumulative / partitioned / 存档补数，唯独漏了 rolling 和 on_change。且
+      rolling 窗口每次滑动都会导致全文哈希变化，在 D03 会每轮产出 NEW_CONTENT（大量重叠文件），这点需要在写 D04
+      前明确预期。
+  4. shape: event 与“快照 diff 推导事件”的语义纠缠
+      • D00 §4.2 与 D01 §3.1 将 event
+      解释为“比较相邻快照找出状态变化，生成开始/结束事件”。但上游本身可能是“直接记录起止时间的事件流”，也可能是“必须
+      靠对比前后两份 snapshot 才能推导出事件的快照”（如 D00 §14）。如果某数据源既需要当快照保留状态、又要 diff
+      出事件，单选 shape 会纠结。建议 shape 只描述源数据固有形态，“快照转事件”放到 D04 映射算子配置。
+  5. access: param_api 固定参数 vs variants 非主变体调度空白
+      • docs/datasets/hko.regional_weather.md:106-114（能见度）和 docs/datasets/censtatd.visitor.md:84-90 都是
+      access: param_api 但不带 url_template 和 params，只填静态 url。导致 ParamApiConnector 与 HttpFileConnector
+      在无模板时职责完全重合（见 D02 §1.2）。不如将 access 按请求构造方式划分：固定地址走
+      static_file（不代表它能进存档，是否可存档已由 backfill 表达），需要参数模板展开的才算 param_api。
+      • D01 §2.3 规定 variants 中非主变体（如 tc）只用于取中文标签，但 D01 与 D02
+      全篇没有定义非主变体何时抓取、由谁调度（尤其是 immd 每次 3.4MB，难道每次主变体更新也要抓一遍 3.4MB 的 tc
+      吗？）。这会影响 D03 §2 把 variant 纳入版本键的落地逻辑。
+  ──────
+  二、重点审阅 2：D02 §6 的结果分类、重试与熔断
+
+  D02 §6 把 REQUEST_REJECTED、CONTENT_MISMATCH、ACCESS_DENIED、CONFIG_ERROR 拆开，是非常贴合实测坑（统计处 CSV 返回
+  HTML、航班 D-91 外返回 400、Zscaler 证书拦截）的好设计。审阅出 4 个关键缺口：
+  1. 4xx 状态码存在漏网与误判：静态文件的 404/410 不能当成 REQUEST_REJECTED 静默 skipped
+      • D02 §6.1 把“4xx 且属于参数问题”归为 REQUEST_REJECTED（不重试、标 skipped）。
+      • 缺口 1：如果 static_file（如 immd 或 hko 固定 CSV）突然返回 404 / 410，这说明上游改 URL
+      或下线了，绝对不是正常的 skipped，必须立刻告警（甚至触发 CKAN 元数据同步），而不能安静等到 3 ×
+      expected_interval 才靠新鲜度告警发现。
+      • 缺口 2：408 Request Timeout 属于 4xx，但在很多网关/代理下是瞬时超时，应明确划入 TRANSIENT_ERROR。
+      • 缺口 3：实测 samples/13_weather/archive/wind_en_20200715_versions.json，存档 API 某天无版本时返回的是 200 OK +
+      空数组，而不是 404！因此对 ArchiveConnector，如果返回 404 更可能是接口异常或当天 zip 尚未生成，不宜一律按
+      REQUEST_REJECTED 忽略。
+  2. 高频轮询（10 分钟）与长退避重试（最长 ~31 分钟）会叠加雪崩
+      • D02 §6.2 退避公式 min(30s × 2^n, 30min) 最多 6 次，总跨度约 31.5 分钟（30s + 60s + 120s + 240s + 480s +
+      960s）。
+      • 对 hko.regional_weather（every: 10m）而言，10:00 的任务如果失败，它会在 10:07:30、10:15:30、10:31:30
+      重试——而此时 10:10、10:20、10:30 的新 FetchTask 已经生成了！源站抖动 20 分钟就会堆出多轮并发重试，且 10:00
+      的任务在 10:15 成功拿到新版本反而会浪费重复抓取。
+      • 对 immd 配了 stop_after_new_content: daily 的资源，09:30 的任务若退避重试到 10:40 才跑，10:30
+      已经成功拿到了它却不知道。
+      • 建议：明确两条保护规则——① 重试总窗口不得超过调度间隔（如 overwrite 超过下一次计划时间则旧任务直接
+      superseded/cancelled）；② 执行重试前检查当日 stop_after_new_content 是否已满足。
+  3. 源站熔断（D02 §6.3）缺少“失败归因过滤”和“Half-Open 探针设计”
+      • D02 §6.3 写“最近 10 分钟失败率 > 50%”和“连续 10 次失败”。
+      • 坑 1（误杀源站）：没有限定“哪些结果计入源站失败”。若某新接资源 URL 写错返回 401（按 §6.1 只暂停该资源）或返回
+      200 HTML（CONTENT_MISMATCH），绝不能计入源站级熔断，否则会连坐封停同一源站下正常的资源。应当只有
+      TRANSIENT_ERROR 和 CONFIG_ERROR 计入源站健康统计。
+      • 坑 2（低频源站 1 次失败变 degraded）：immd / censtatd / aahk 10 分钟内通常只有 1 次请求，1 次失败就是 100% >
+      50%。必须加最小样本数门槛（如 N >= 5）。
+      • 坑 3（Half-Open 探针消耗业务任务重试）：down 状态每 15 分钟试探一次，是拿队列里的正常 FetchTask
+      当探针，还是发专用探针（如 HEAD/TLS 握手）？如果拿正常 FetchTask 当探针，连续试探失败不应消耗该任务的 attempts
+      次数导致它误进 dead。
+  4. FetchTask.status 状态枚举与 CONTENT_MISMATCH 等结果未对齐
+      • D02 §2.1 的任务状态只有 pending → running → succeeded / unchanged / skipped / failed /
+      dead。CONTENT_MISMATCH、ACCESS_DENIED、CONFIG_ERROR 均不重试，它们在任务表里应该落成什么状态（failed？新增
+      quarantined / blocked？）需要对齐，否则运维面板无法区分“真失败待重放”和“已隔离”。
+  ──────
+  三、重点审阅 3：D03 §4 的版本时间线与去重
+  D03 §4 基于版本时间线查找前后邻居 p / n 并利用 redundant 吸收“补数插入历史中间”的设计非常精巧，但在数据库实现与
+  live/archive 混合场景下有 4 个必须修补的硬伤：
+  1. 【逻辑 Bug】查找前驱 p 和后继 n 未明确过滤 redundant = false，且“插在被吸收区间的中间”会丢失状态回跳
+      • 看 D03 §4.1：
+          • 步骤 1：“找 t 之前（含 t）最近的版本 p”。如果此前 10:20 (C) 被 10:10 (C) 吸收而标记了 redundant =
+          true，之后 10:25 (C) 到达时，若 SQL 没加 WHERE redundant = false，p 会命中已经失效的 10:20 那行，把
+          last_seen_at 更新到废弃版本上！
+          • 更隐蔽的场景（区间被后来落地的中间值切开）：假设真实世界是 10:10(C) → 10:15(D) → 10:20(C)。若 10:20(C)
+          先由 live 落地，接着 10:10(C) 落地把 10:20(C) 标为 redundant = true（且把 10:10 的 last_seen_at 推到
+          10:20），之后若 10:15(D) 从另一个渠道/重抓插进来：如果不检查并恢复后面的 10:20(C)，10:20 从 D 变回 C
+          的真实变化就会永久消失！哪怕包内按 archived_at 排序（D03 §6.1）能避免同一包内乱序，跨 LIVE / REFETCH /
+          跨包的乱序依然可能触发。
+      • 建议：在 D03 §4.1 明确查询 p 与 n 均需限定 redundant = false；同时明确：一旦新版本 v 插在 p 和 p.last_seen_at
+      之间（v.version_time < p.last_seen_at），应截断或重算 p.last_seen_at，必要时由该时间段重检是否需要恢复紧邻的
+      redundant 版本（或禁止跨模式把 last_seen_at 越过未确认区间）。
+  2. 【高频抖动陷阱】live（fetched_at）与 archive（archived_at）共用 version_time
+  会导致大量版本每晚被重新标记和重复解析
+      • 用 hko.regional_weather 实测时间差来推演：实测存档包里的 archived_at 集中在每 10 分钟的 :08 / :18 /
+      :28（samples/13_weather/archive/temperature_en_20261209_versions.json）。
+      • 如果 live 轮询恰巧落在 :09 / :19（只比存档采集晚 1 分钟）：
+          • 白天 144 次 live 全部作为 NEW_CONTENT 入库并触发 D04 解析入 Core（source_file_id = F_live）。
+          • 半夜 02:00 每日补齐跑昨晚日包，存档里的 archived_at（:08）全部早于白天的 fetched_at（:09）！
+          • 按 D03 §4.1 规则，这 144 份内容完全相同的 F_live 会在每晚被全部标为 redundant = true，同时新建 144 份
+          F_arch（NEW_CONTENT）并触发 RawBundleLanded，让 D04 对昨天 144 份一模一样的数据再解析、再覆盖一遍（且 Core
+          的 source_file_id 会反复被改写，否则 Core 会指向一个 redundant=true 的文件）。
+      • 建议：考虑给同 change_hash 且在短期窗口内（例如与随后几分钟内的 live 相同）做处理优化——要么由 D04
+      检查同资源是否已处理过同 sha256（若跳过重算则 Core 保留原 file_id，或仅更新映射引用），要么在 RawBundleLanded
+      中区分“真正补充了 live 漏掉的新内容”和“仅提前了 version_time 起点”。至少要在 D03/D04 里算清楚这笔每晚重跑开销。
+  3. 【并发与边界细节】version_time 相等冲突与 pg_advisory_xact_lock 哈希函数
+      • 当 t == p.version_time 且 p.change_hash != h 时（存档时间戳精度只到分钟
+      HHmm，若同一分钟内存在两个版本，或高并发同秒级 fetched_at），D03 §4.1 会允许同 (version_key, version_time)
+      存在两行不同哈希的记录，导致 [version_time, next_version_time) 有效区间长度为 0 且后续 ORDER BY version_time
+      DESC 查找 p 不确定。需规定严格唯一约束或二级排序键（如 file_id UUIDv7）。
+      • D03 §4.1 的 pg_advisory_xact_lock(hash(K)) 在实现时注意 PostgreSQL 接受 64 位 bigint（或两个
+      int），不可直接用 Java 32 位 String.hashCode()，应使用稳定 64 位哈希（如对 K 做 SHA-256 取前 8 字节转 long）。
+  4. 【实现可行性冲突】forEachNewMember “流式” vs “按 archived_at 排序”
+      • 实测 samples/13_weather/archive/temperature_en_20261209_daily.zip 的 zip 条目顺序为 0018 → 0008 →
+      0028——包内条目本身并不是按时间排好序的！
+      • D03 §6.1 要求“按 archived_at 排序”且“遍历是流式的，不把整包读进内存”；D03 §9 forEachNewMember 也承诺“按
+      archived_at 顺序读”。
+      • 如果依赖 BlobStore.get(key) 返回的 InputStream（D03 §8.1），ZipInputStream 无法跳读排序！在 V1
+      本地磁盘阶段必须明确：landBundle 和 forEachNewMember 是基于本地临时文件/磁盘文件的 ZipFile（随机寻址目录索引 +
+      流式解压单个条目），未来换 S3BlobStore 时需先将整包落盘到临时文件再使用 ZipFile。
+
+  ──────
+  四、对照真实样本（samples/）与跨文档审阅的实操发现
+
+  通过直接检查本地 samples/ 下的 ZIP、CSV、JSON
+  文件，发现了几处设计文档未覆盖到、但第一段编码必然撞上的真实数据特性：
+  1. 【实测 Bug】存档 ZIP 内含有目录条目（Directory Entry）
+      • 实测 temperature_en_20200715_daily.zip、temperature_en_20230715_daily.zip、daily_passenger_en_20210601_daily.
+      zip 的第一条 entry 均为目录项（例如 https%3A%2F%2Fdata.weather.gov.hk%2FweatherAPI%2Fhko_data%2Fregional-
+      weather%2F/）。
+      • 按 D03 §6.2 的分类表，目录条目既不是 data 也不是 dictionary，会被判为 unknown，导致每个月包都触发“出现
+      unknown 成员”的告警（D03 §13）。必须在 §6.2 第一步明确跳过 entry.isDirectory()。
+  2. 【实测 Bug】早期存档包里 data-dictionary.pdf 的日期格式不统一
+      • D02 §9.2 与 D03 §6.2 均写死了 <YYYYMMDD-HHmm>-<原文件名>。
+      • 但实测 samples/13_weather/archive/temperature_en_20230715_daily.zip 中的字典文件名为 2021-05-19-data-
+      dictionary.pdf（YYYY-MM-DD，无 -HHmm），而 2026 年包里才是 20250312-0000-data-dictionary.
+      pdf。解析字典日期时需要同时兼容两种前缀格式。
+  3. 【实测发现】历史气象包中存在“只有表头、0 行数据”的 68 字节空 CSV
+      • 实测 samples/13_weather/archive/temperature_en_20200715_daily.zip 中有 31 个文件（每天 21:47）大小仅 68
+      字节，内容仅为 Date time,Automatic Weather Station,Air Temperature(degree Celsius)\n。
+      • docs/datasets/hko.regional_weather.md:100 目前只配了 expect_content: csv，没有配 min_size。如果将来 live
+      出现这种纯表头空文件，是作为正常空快照打断版本时间线（且在 D04 产出 0 条记录），还是应该用 min_size /
+      规则拦截进隔离区？需要在 D02 §7 或 D03 定好基调。
+  4. 【实测发现】aahk.flight 的响应块数量并不固定是 3 块
+      • aahk.flight.md §3 写“含前一天、请求日、后一天三块”。但检查本地样本：
+          • probe/2026-12-09、12-04、11-11、09-12 均只返回当天 1 块；
+          • 2026-12-10 客运到港返回 3 块（12-09/10/11），客运离港返回 2 块（12-09/10），而货运到港返回了 12-08（D-
+          2）、12-09、12-10。
+      • 已比对过 2026-12-10 响应中 12-09 块的 10 个延误跨日航班，它们均已完整存在于 probe/2026-12-09
+      响应中（字段一致）。因此 docs/datasets/aahk.flight.md:106 用 hash_scope 仅抽取 date == '{date}'
+      的方案成立；只是需修正文档描述（“最多包含相邻 1~2 日跨日航班块，非固定 3 块”），且要注意 hash_scope
+      在实际执行时 JSONPath $[?(@.date == '{date}')] 会返回数组，且需递归忽略 lastUpdatedTime 并做规范化 JSON
+      序列化后再哈希。
+  5. 【模块边界矛盾】hash_scope 到底归 ingest 还是 rawstore？
+      • D02 §13 把 hash_scope 放进了 ingest/internal/detect/；
+      • 而 D03 §3 和 D03 §9 又写 rawstore 从 catalog 读取 hash_scope 并计算 change_hash！
+      • 若让 rawstore 算 hash_scope，rawstore 就必须引入 JSONPath（以及请求参数 {date} 的替换逻辑），这直接违背了
+      D03 §0“原始层不解析业务内容”的原则。建议统一由 ingest 算出 change_hash（不透明字符串）连同原始字节一起交给
+      rawstore.land()，rawstore 只负责保存字节、校验整包 sha256、以及按传入的 change_hash 维护时间线。
+  6. 【前瞻性模型张力（给写 D04/D05 留的预警）】observation 主键 vs dims 多维度
+      • D00 §4.4 定义 Core 主键为 (metric_id, entity_id, ts, grain)；
+      • 但 D01 §7.3 和 immd.daily_passenger.md §5 写着 id: border.passengers, dims: [control_point, direction]。如果
+      entity_id 只放 control_point（CP_HUANGGANG），那同一天、同一口岸的 Arrival 和 Departure
+      就会拥有完全相同的主键而互相覆盖！要么拆成两个 metric_id（border.passengers.in / .out），要么 Core
+      主键/维度模型必须支持多维度键（否则写 D05 时就要重构 D01 §7.3）。
+  7. 文档零星笔误与字段小冲突
+      • D00 §4.2：明细型 record 表格行和下方备注重复粘贴了两遍。
+      • D01 §7.2：resources 骨架里遗漏了 data_dictionary_url（但文字表 §2.3 与实际 hko 草案都用了）。
+      • D01 §7.2 vs §8.2：dataset.yaml 中 source 指的是 source_id（如 immd），而参考数据别名里 source 指的是
+      dataset_id（如 immd.daily_passenger）。同名字段指代不同层级，建议别名表改名为 dataset。
+      • D03 §8.2：对象存储 Key 包含 <variant>，但未声明无多语言变体资源（如 aahk.flight、censtatd.visitor）时该段填
+      default 还是 en。
+      • D02 §9 未说明遇到配置了 url_history 的资源时，存档补数如何按时间段切换传给 list-file-versions 的 url 参数。
+  ──────
+  五、整体可行性分析
+  1. 技术路线与环境验证：高度可行，已扫清最大外部未知数
+          2. 明确 hash_scope 放 ingest 算 change_hash，rawstore 只收哈希不做内容解析；
+          3. 补齐 D02 §6（区分静态 404/410 与参数越界、408
+          归瞬态、高频任务超时取消旧重试、仅瞬态/配置错误进源站熔断）；
+          4. 明确 D01 §3 中 cumulative 修订标识、非主变体抓取机制与 observation 多维度和主键的关系（为 D04/D05
+          铺路）。

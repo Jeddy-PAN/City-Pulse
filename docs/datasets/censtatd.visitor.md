@@ -28,7 +28,8 @@
 |---|---|---|
 | shape | `statistic` | 月度 / 年度汇总 |
 | publication | `cumulative` | `full_series=1` 每次返回全序列 |
-| access | `param_api` | 带参数的 API |
+| revisions | `possible` | 统计数据常会修订近几期；`sd_value` 可能是临时数 / 修订标记，未确认前按可能修订处理 |
+| access | `static_file` | 固定 URL（查询参数固定，不需要展开模板） |
 | backfill | `self_contained` | 一次请求即全部历史 |
 
 ## 3. 样本观察
@@ -55,6 +56,7 @@
 
 ## 5. 映射要点（给 D04）
 
+- 每个新版本**整份重新解析**并 upsert（`revisions: possible`）；
 - 按 `freq` 拆开：`M` 进月度指标；`Y` 可以由月度汇总得到，是否单独入库待定（censtatd-Q1）；
 - 维度描述去掉首尾空白；维度以**代码**为主键（`REGION`、`CONTROL_P`），描述作为标签；
 - 650-80006 的口岸代码映射到口岸参考数据（docs/reference/control_points.md）；
@@ -86,7 +88,7 @@ resources:
     source: censtatd
     url: https://www.censtatd.gov.hk/api/get.php?id=650-80001&lang=en&full_series=1
     format: json
-    classification: { shape: statistic, publication: cumulative, access: param_api, backfill: self_contained }
+    classification: { shape: statistic, publication: cumulative, access: static_file, backfill: self_contained, revisions: possible }
     schedule: { cron: "0 0 10 * * *", tz: Asia/Hong_Kong }
     freshness: { expected_interval: 35d }
     validators:
@@ -109,3 +111,4 @@ resources:
 | 版本 | 日期 | 修改 |
 |---|---|---|
 | v0.1 | 2026-12-11 | 从 R01、D01 v0.5 §3.1 / §7.5、D02 v0.4 §3.1 / §5.2 迁出 |
+| v0.2 | 2026-12-14 | RV01：`access` 改为 `static_file`；新增 `revisions: possible` 及处理方式 |

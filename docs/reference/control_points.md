@@ -19,19 +19,19 @@ control_points:
     name_tc: 皇岗管制站
     district: Yuen Long
     aliases:
-      - { source: immd.daily_passenger, value: "Lok Ma Chau",  valid_to:   2026-10-11 }
-      - { source: immd.daily_passenger, value: "Huanggang",    valid_from: 2026-10-12 }
-      - { source: censtatd.visitor,     value: "Huanggang Control Point" }
+      - { dataset: immd.daily_passenger, value: "Lok Ma Chau",  valid_to:   2026-10-11 }
+      - { dataset: immd.daily_passenger, value: "Huanggang",    valid_from: 2026-10-12 }
+      - { dataset: censtatd.visitor,    value: "Huanggang Control Point" }
   - id: CP_MACAO_FERRY
     name_en: Macao Ferry Terminal
     aliases:
-      - { source: immd.daily_passenger, value: "Macau Ferry Terminal", valid_to: 2025-12-31 }
-      - { source: immd.daily_passenger, value: "Macao Ferry Terminal", valid_from: 2026-01-01 }
+      - { dataset: immd.daily_passenger, value: "Macau Ferry Terminal", valid_to: 2025-12-31 }
+      - { dataset: immd.daily_passenger, value: "Macao Ferry Terminal", valid_from: 2026-01-01 }
   - id: CP_AIRPORT
     name_en: Airport
     aliases:
-      - { source: immd.daily_passenger, value: "Airport" }
-      - { source: aahk.flight,          value: "HKG" }
+      - { dataset: immd.daily_passenger, value: "Airport" }
+      - { dataset: aahk.flight,         value: "HKG" }
 ```
 
 完整清单编码时整理：immd.daily_passenger 有 18 个原始名称，650-80006 有 17 个口岸（含 `Total`、`River Trade Terminal`）。
@@ -48,3 +48,4 @@ control_points:
 | 版本 | 日期 | 修改 |
 |---|---|---|
 | v0.1 | 2026-12-11 | 从 D01 v0.5 §8.1、§10 迁出 |
+| v0.2 | 2026-12-14 | RV02 #4.3：别名字段 `source` 改为 `dataset`（与 D01 §8.2 一致） |

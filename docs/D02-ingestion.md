@@ -3,7 +3,7 @@
 | 项目 | 内容 |
 |---|---|
 | 文档编号 | D02 |
-| 版本 | v0.7 |
+| 版本 | v0.9 |
 | 日期 | 2026-12-11 |
 | 上游文档 | D00 总体架构、D01 数据集注册表 |
 | 相关档案 | `docs/datasets/`、`docs/reference/sources.md`、D09 §2 |
@@ -52,8 +52,8 @@ public interface SourceConnector {
 
 | Connector | 场景 | 选用条件 |
 |---|---|---|
-| `HttpFileConnector` | 静态 URL | `access: static_file` |
-| `ParamApiConnector` | URL 模板 + 参数展开，或参数固定的动态接口 | `access: param_api` |
+| `HttpFileConnector` | 固定 URL（包括查询参数固定的动态接口） | `access: static_file` |
+| `ParamApiConnector` | URL 模板 + 参数展开 | `access: param_api` |
 | `ArchiveConnector` | data.gov.hk 历史存档 API | `backfill: archive` 的补数和每日补齐（§4、§9） |
 | `CkanMetaConnector` | CKAN 元数据 | 所有数据集的元数据同步（D01 §4.2） |
 | `PushReceiver` | 上游推送（后期） | — |
@@ -72,10 +72,14 @@ public interface SourceConnector {
 |---|---|
 | `task_id` | 主键 |
 | `resource_id` | 资源 |
+| `variant` | 语言变体；没有变体为 `default`（D01 §2.3） |
 | `mode` | live / archive / refetch |
 | `partition_key` | 分区参数，例如航班的 `date=2026-12-10`，存档包的时间戳 `20230701`；静态文件为空 |
-| `idempotency_key` | `resource_id + mode + partition_key + 计划时间`，同一键只执行一次 |
-| `status` | `pending → running → succeeded / unchanged / skipped / failed / dead` |
+| `idempotency_key` | `resource_id + variant + mode + partition_key + scheduled_at`，同一键只执行一次 |
+| `scheduled_at` | 计划执行时间 |
+| `deadline_at` | 重试截止时间，**生成任务时算好**：固定间隔 = `scheduled_at + every`；cron = `CronExpression.next(scheduled_at)`；补数作业、首次分区回溯为空（§6.2） |
+| `status` | `pending → running`；可重试的失败回到 `failed`（等待重试）；**挂起态** `blocked`（带 `blocked_scope`，恢复后回 `pending` 或 `superseded`，§6.5）；终态：`succeeded / unchanged / conflict / skipped / superseded / quarantined / dead`（对照见 §6.4） |
+| `blocked_scope` | `SOURCE`（源站暂停）/ `RESOURCE`（资源暂停）；只在 `blocked` 时有值 |
 | `attempts` / `next_attempt_at` | 重试控制 |
 | `job_id` | 属于哪个补数作业（日常任务为空） |
 
@@ -87,6 +91,7 @@ public interface SourceConnector {
 |---|---|
 | `overwrite` | 最后一个新内容的抓取时间 + 内容哈希 |
 | `cumulative` | 最新内容哈希 + 文件内的最大日期 / 月份 |
+| `rolling` | 最新内容哈希 + 文件内的最大观测时间（窗口每滑动一次都是新版本，属正常） |
 | `partitioned` | 每个分区的最新哈希 + 已抓次数 + 是否已定稿（§5.3） |
 | 存档补数 | 已完成的最早 / 最晚周期 |
 
@@ -100,9 +105,11 @@ public interface SourceConnector {
 
 ```
 请求 ─┬─ 304 Not Modified → 记 "unchanged (304)"，不下载正文；调用 rawstore.recordSighting
-      └─ 200              → 交给 rawstore.land()，按版本时间线判断：
-                              ├─ 与前一版本 change_hash 相同 → UNCHANGED（只更新 last_seen_at，正文丢弃）
-                              └─ 不同                        → NEW_CONTENT（存储，rawstore 发 RawFileLanded）
+      └─ 200              → 采集层算 change_hash（§3.2），连同正文交给 rawstore.land()，按时间线判断（D03 §4.2）：
+                              ├─ 与前一版本相同 → UNCHANGED（看到：更新 last_seen_at，正文丢弃）
+                              ├─ 与后一版本相同 → UNCHANGED（向前延伸，存档补数时常见）
+                              ├─ 同一时刻已有不同内容 → CONFLICT（D03 §4.2 规则 0，告警）
+                              └─ 其他           → NEW_CONTENT（存储，rawstore 发 RawFileLanded）
 ```
 
 "内容没变"的记录不能省：它证明数据在这个时刻仍然有效（D00 §5.2）。
@@ -129,6 +136,8 @@ public interface SourceConnector {
     ignore: [ <field>, ... ]  # 计算前删掉的易变字段
   ```
 - `hash_scope` 只影响"判断有没有变化"，**存储的仍是完整的原始正文**；
+- **`change_hash` 由采集层计算**，交给原始层（D03 §3）；存档包成员由采集层提供的 `ContentInspector` 按同一规则计算（D03 §6.1），原始层不解析内容；
+- 计算方法：`select` 的结果（JSONPath 返回数组）先**规范化**——递归删除 `ignore` 中的字段、对象键排序、紧凑序列化（UTF-8、无多余空白）——再取 SHA-256；没配 `hash_scope` 时 `change_hash = sha256`；
 - 没配 `hash_scope` 的资源如果"未变化比例"长期为 0，告警提示检查（§12）。
 
 > 示例：`aahk.flight` 的响应带前后两天和 `lastUpdatedTime`，见其档案 §4。
@@ -146,7 +155,7 @@ public interface SourceConnector {
   对每个 backfill=archive 的资源：
     1. 按天查询 list-file-versions（昨天），取 timestamps-zip
     2. 下载昨天的日包
-    3. 解包后按内容哈希去重（§9.3）：live 已经拿到的内容自动跳过，只登记 live 漏掉的版本
+    3. 原始层解包并按时间线规则落地（D03 §4.2）：live 已拿到的内容只把版本起点前移（向前延伸），只有 live 漏掉的内容产生新版本
 ```
 
 - **不做逐版本对账的原因**：版本列表只有时间戳、没有哈希，live 的抓取时间和存档的版本时间也对不上，两边没法逐条比较。直接下载日包再按哈希去重，效果相同，逻辑更简单；
@@ -163,9 +172,10 @@ public interface SourceConnector {
 |---|---|---|---|
 | overwrite 覆盖式 | 与更新周期相同；`backfill: none` 时**不得长于**更新周期 | 条件请求 + 哈希 | 存档（有的话） |
 | cumulative 累积全量 | 在发布时间之后安排一段重试窗口 | 条件请求 + 哈希 | 不需要：最新一份就包含全部历史 |
-| partitioned 按参数分区 | 每天，覆盖一个重抓窗口（§5.3） | 每个分区分别哈希 | 按分区回溯，受 API 窗口限制 |
-| rolling 滚动窗口 | 短于窗口长度 | 哈希；重叠部分由处理层去重 | 存档 |
-| on_change 变化触发 | 短间隔 | 哈希 | 存档 |
+| partitioned 按时间分区 | 每天，覆盖一个重抓窗口（§5.3） | 每个分区分别哈希 | 按分区回溯，受 API 窗口限制 |
+| rolling 滚动窗口 | 短于窗口长度 | 哈希；窗口每次滑动都是新版本，重叠记录由处理层去重 | 存档 |
+
+> v0.8 起没有 `on_change`：更新时间不规律只影响轮询间隔，用 `schedule` 表达（RV01 #1.3）。
 
 ### 5.2 采集计划的确定原则
 
@@ -181,7 +191,7 @@ public interface SourceConnector {
 
 ### 5.3 partitioned 资源的分区重抓与定稿
 
-适用于 `publication: partitioned`：同一资源按参数（通常是日期）拆成多个分区，每个分区单独抓取、单独判断变化。
+适用于 `publication: partitioned`：同一资源按**时间参数**（日期）拆成多个分区，每个分区单独抓取、单独判断变化，一段时间后定稿（D01 §3）。
 
 1. **重抓窗口**：`schedule.partitions` 给出每次要抓的相对分区（如 `D-3 … D-1`），因为近期分区的内容可能还在变；
 2. **定稿**：每个分区抓满 `finalize.after_fetches` 次后定稿，之后不再抓；中间内容没变的那几次记 `UNCHANGED`；
@@ -202,31 +212,71 @@ public interface SourceConnector {
 | 结果 | 典型情况 | 动作 |
 |---|---|---|
 | `NEW_CONTENT` | 200，原始层判定为新版本（D03 §4） | 存储，原始层发事件 |
-| `UNCHANGED` | 304，或原始层判定与前一版本相同 | 记日志，原始层更新 `last_seen_at` |
-| `TRANSIENT_ERROR` | 超时、连接重置、5xx、429 | 退避重试 |
-| `REQUEST_REJECTED` | 4xx 且属于参数问题，例如航班 `D-91` 以外的 400、存档 404 | **不重试**，标 `skipped`，记原因 |
-| `CONTENT_MISMATCH` | 200 但内容不对，例如期望 CSV 拿到 HTML | 正文进隔离区，告警，不重试 |
+| `UNCHANGED` | 304，或原始层判定为"看到"或"向前延伸"（D03 §4.2） | 记日志 |
+| `CONFLICT` | 原始层判定为同刻冲突（D03 §4.2 规则 0） | 正文已保存为冲突记录，原始层告警；不重试 |
+| `TRANSIENT_ERROR` | 超时、连接重置、5xx、408、429；存档 `get-file` 对版本列表里出现过的时间戳返回 404 | 退避重试（§6.2） |
+| `REQUEST_REJECTED` | `param_api` 资源的已知参数报错：响应命中资源配置的 `request_rejection`（例如 `status: 400` 且正文含 `out of valid range`） | **不重试**，标 `skipped`，记原因 |
+| `RESOURCE_GONE` | `static_file` 资源返回 404 / 410；`param_api` 资源返回**未命中** `request_rejection` 的 404 / 410 | **暂停该资源**，立即告警，触发一次 CKAN 元数据同步（D01 §4.2）；URL 失效不能等新鲜度告警才发现 |
+| `CONTENT_MISMATCH` | 200 但内容不对：期望 CSV 拿到 HTML，或数据条数少于 `min_records`（§7） | 正文进隔离区，告警，不重试 |
 | `ACCESS_DENIED` | 401 / 403 | **只暂停该资源**，告警，等人工处理（可能只是某个资源被拒，不影响同源站的其他资源） |
 | `CONFIG_ERROR` | TLS 证书校验失败、DNS 解析不了 | **整个源站暂停**，告警，等人工处理 |
+
+> 存档 `list-file-versions` 某天没有版本时返回 **200 + 空列表**（样本已确认），这是正常的"无数据"，记 `UNCHANGED`；`get-file` 只对列表里出现过的时间戳调用，所以此时的 404 视为接口异常（RV01 #2.1）。`list-file-versions` 本身返回 404 / 410 同样视为接口异常：按 `TRANSIENT_ERROR` 有限重试，用尽后告警并暂停该补数作业（RV02 #3.2）。
 
 ### 6.2 重试策略
 
 - 只有 `TRANSIENT_ERROR` 会重试；
 - 指数退避加随机抖动：`min(30s × 2^n, 30min)`，最多 6 次；
 - 遇到 429 时优先按 `Retry-After` 等待；
+- **重试截止**：按任务的 `deadline_at`（§2.1，生成任务时已算好，不按失败时刻推算）。计算退避时若 `next_attempt_at ≥ deadline_at`，**当场**标 `superseded`，由下一轮接手（避免 10 分钟一轮的资源叠出多轮并发重试）。例：每天 09:30～12:30 每小时一次的 cron，09:30 任务的截止是 10:30，12:30 任务的截止是次日 09:30。`deadline_at` 为空（补数作业、首次分区回溯）不受此限；
+- **执行前检查**：每次执行（含重试）前先检查停止条件，例如 `stop_after_new_content` 当天已满足 → 标 `skipped`；
 - 重试用尽 → `dead`，进入失败任务列表，可以人工重放。
 
 ### 6.3 源站熔断
 
-按源站统计最近的结果：
+**只有 `TRANSIENT_ERROR` 和 `CONFIG_ERROR` 计入源站健康**。`REQUEST_REJECTED`、`RESOURCE_GONE`、`ACCESS_DENIED`、`CONTENT_MISMATCH` 都是单个资源的问题，计入只会误伤同源站的其他资源。
 
 | 条件 | 状态 | 行为 |
 |---|---|---|
 | 正常 | `healthy` | — |
-| 最近 10 分钟失败率 > 50% | `degraded` | 降低并发，延长间隔 |
-| 出现 `CONFIG_ERROR`，或连续 10 次失败 | `down` | 暂停该源站所有任务，每 15 分钟试探一次 |
+| 最近 10 分钟**至少 5 次**计入的请求，且失败率 > 50% | `degraded` | 降低并发，延长间隔 |
+| 出现 `CONFIG_ERROR`，或连续 10 次计入的失败 | `down` | 该源站的任务标 `blocked(SOURCE)`，调度器停止生成新任务；每 15 分钟发一次**专用探针** |
+
+- 最小样本数是为低频源站设的：一天只请求几次的源站，一次失败就是 100%；
+- `degraded` 是滑动窗口的**实时计算结果**：每次计入请求时、以及每分钟定时重算一次，窗口内不再满足条件就回到 `healthy`（RV02 #3.4）。低频源站因此进不了 `degraded`，这是可接受的：它们靠"连续 10 次失败 → `down`"兜底；
+- 探针 = TLS 握手 + 对一个已知资源发 `HEAD`，**不用业务任务**，所以不消耗任务的重试次数；探针成功 → `healthy`，按 §6.5 恢复 `blocked(SOURCE)` 的任务。
 
 > 依据：样本抓取时 Zscaler 导致 6 个源站中 5 个整体失败（R01 前置问题）。按源站熔断，能把"一个源站的问题"和"一堆独立的失败"区分开。
+
+### 6.4 结果与任务状态对照
+
+| 结果 | 任务状态 |
+|---|---|
+| `NEW_CONTENT` | `succeeded` |
+| `UNCHANGED` | `unchanged` |
+| `CONFLICT` | `conflict` |
+| `TRANSIENT_ERROR` | 可重试 → `failed`（等待重试）；用尽 → `dead`；到截止时间 → `superseded` |
+| `REQUEST_REJECTED` | `skipped` |
+| `RESOURCE_GONE`、`ACCESS_DENIED` | `blocked(RESOURCE)` |
+| `CONTENT_MISMATCH` | `quarantined` |
+| `CONFIG_ERROR` | `blocked(SOURCE)` |
+| 执行前检查发现停止条件已满足 | `skipped` |
+
+### 6.5 挂起与恢复
+
+- **挂起期间调度器不为该资源（`RESOURCE`）或该源站下所有资源（`SOURCE`）生成新任务**，避免停机期间积压；
+- **恢复触发**：
+  - `SOURCE`：探针成功（§6.3），只放行 `blocked_scope = SOURCE` 的任务，资源级暂停不受影响；
+  - `RESOURCE`：① 启动同步配置时发现该资源的关键配置（`url`、`url_template`、`params`、`source`）哈希变了，自动解除；② `IngestFacade.resume(resourceId)` 手动解除；
+- **恢复时怎么补**：已过 `deadline_at` 的挂起任务一律 `superseded`，再按资源类型补一轮：
+
+| 资源 | 补什么 |
+|---|---|
+| `overwrite` / `rolling` / `cumulative` | 立即生成 1 个任务 |
+| `partitioned` | 为所有**未定稿**且仍在 API 窗口内的分区各生成 1 个任务（停机超过重抓窗口时，靠这一步补回定稿次数） |
+| 补数作业 | 从断点续跑 |
+
+- 任务**不固化 URL**：执行时按当前配置重新生成，所以改过 URL 的资源恢复后直接用新 URL（RV02 #3.1、#3.2）。
 
 ---
 
@@ -238,10 +288,11 @@ public interface SourceConnector {
 |---|---|---|
 | `expect_content` | 按内容开头嗅探类型：HTML（`<!DOCTYPE`、`<html`）、JSON（`{` / `[`）、ZIP（`PK`）、CSV（文本 + 分隔符） | 统计处 CSV 链接返回 200 + HTML 网页 |
 | `min_size` | 正文不能为空或太小 | — |
+| `min_records` | 至少有几条数据。CSV：表头之后的**非空行**数（去掉 BOM、空白行）；JSON：配 `records_path`（如 `$.dataSet`）时数该数组的元素，没配只检查非空。**`shape: snapshot` 的 CSV 默认 1** | 早期存档里有只含表头的 68 字节空 CSV（RV01 #4.3、RV02 #4.3） |
 | `json_path` 断言 | 例如统计处 `$.header.status.code == 0` | 统计处 JSON 自带状态 |
 | 记录 BOM | 只记录有没有 BOM，**不去掉** | en / tc 文件 BOM 不一致 |
 
-校验不过 → `CONTENT_MISMATCH`。
+校验不过 → `CONTENT_MISMATCH`。存档包成员不走隔离区，由 `ContentInspector` 判为无效（D03 §6.1）。
 
 ---
 
@@ -274,10 +325,12 @@ public interface SourceConnector {
 | 步骤 | 接口 | 注意 |
 |---|---|---|
 | 1. 查版本 | `list-file-versions?url=&start=&end=` | 单次最多返回 1 万条；**按天查询**（2023 年气温一天约 720 个版本，一个月约 2.2 万个，按月查会超限）；补数只用返回里的 `timestamps-zip` 定位要下载的包 |
-| 2. 下载 | `get-file?url=&time=` | 返回 302，跟随即可；`time` 用版本时间戳或包的时间戳 |
+| 2. 下载 | `get-file?url=&time=` | 返回 302，跟随即可；`time` 用版本时间戳或包的时间戳；只对版本列表里出现过的时间戳调用 |
 | 3. 解包 | — | 见 §9.2 |
 
 > 落在月包时期的日期，按天查询返回的都是同一个月包（时间戳为当月 1 日，R01）。按包的时间戳去重，一个月只下载一次。
+
+**URL 变更**：资源配了 `url_history` 时，按各 URL 的有效期把补数范围分段，每段用当时的 URL 调存档 API（RV01 #4.6）。
 
 ### 9.2 存档包的格式（样本实测）
 
@@ -285,7 +338,10 @@ public interface SourceConnector {
 |---|---|
 | 两种包 | 近期是**日包**（`period: D`）；较早的是**月包**（`period: M`，时间戳为当月 1 日） |
 | 包内路径 | `URL编码的原始目录/YYYYMMDD-HHmm-原文件名` |
-| 额外文件 | 每个包里夹着 `YYYYMMDD-0000-data-dictionary.pdf`，内容只是一个链接 |
+| 额外文件 | 每个包里夹着数据字典 PDF（内容只是一个链接）；文件名有 `YYYYMMDD-0000-data-dictionary.pdf` 和早期的 `YYYY-MM-DD-data-dictionary.pdf` 两种 |
+| 目录条目 | 早期月包里有一个目录条目 |
+| 条目顺序 | 包内条目**不按时间排序** |
+| 空文件 | 早期月包里有只含表头的 CSV |
 | 重复内容 | 包内大量重复（示例：`hko.regional_weather` 2023-07 气温月包 22,341 个文件，只有 4,454 个不同内容） |
 
 ### 9.3 处理流程
@@ -327,32 +383,19 @@ public interface SourceConnector {
 
 | 字段 | 说明 |
 |---|---|
-| `resource_id`、`mode`、`partition_key` | 来源 |
+| `resource_id`、`variant`、`mode`、`partition_key` | 来源 |
 | `request_url`、`final_url` | 请求的 URL 和跟随重定向后的 URL |
 | `status`、响应头（Content-Type、ETag、Last-Modified、Content-Length） | 原样 |
 | `sha256`、`size` | 内容标识 |
+| `change_hash` | 采集层按 `hash_scope` 计算（§3.2）；没配时等于 `sha256` |
 | `fetched_at` | 抓取时间（UTC 存储，展示用 HKT） |
 | `archived_at` | 存档版本时间（仅 archive 模式） |
 | `bom`、`sniffed_type` | 轻量校验结果 |
-| `bundle` | 存档模式：包的 `period`、时间戳；整包通过 `landBundle` 交付（D03 §9） |
+| `bundle` | 存档模式：包的 `period`、时间戳、`expectedFilenames`（当前 URL 和 `url_history` 的文件名）；整包通过 `landBundle` 交付（D03 §9） |
 
 ### 11.2 事件
 
-```json
-{
-  "type": "RawFileLanded",
-  "schema_ver": 1,
-  "file_id": "…",
-  "resource_id": "hko.regional_weather.temperature",
-  "mode": "ARCHIVE",
-  "partition_key": "20230701",
-  "sha256": "…",
-  "fetched_at": "2026-12-11T06:30:00Z",
-  "archived_at": "2023-07-01T00:01:00+08:00"
-}
-```
-
-只放指针，不放内容（D00 §5.1 claim-check）。事件由原始层发出；存档包落地发 `RawBundleLanded`，格式见 D03 §7。
+事件由原始层发出（D03 §7）：live / refetch 产生新版本发 `RawFileLanded`，存档包落地发 `RawBundleLanded`。事件只放指针，不放内容（D00 §5.1 claim-check）。
 
 ### 11.3 抓取日志
 
@@ -374,7 +417,7 @@ public interface SourceConnector {
 **告警**：
 - 源站 `down`；
 - 资源新鲜度超过 `freshness.expected_interval` 的 3 倍；
-- 出现 `CONTENT_MISMATCH`；
+- 出现 `CONTENT_MISMATCH` 或 `RESOURCE_GONE`；
 - 未配 `hash_scope` 的资源"未变化比例"连续一周为 0（§3.2）。
 
 ---
@@ -386,11 +429,11 @@ ingest/
 ├── api/            IngestFacade（触发补数、查询任务状态）、事件类型
 └── internal/
     ├── schedule/   根据 catalog 生成 FetchTask
-    ├── executor/   领取任务、限速、重试、熔断
+    ├── executor/   领取任务、限速、重试（含截止与执行前检查）、熔断与探针
     ├── connector/  HttpFile / ParamApi / Archive / CkanMeta
     ├── http/       HTTP 客户端、TLS profile、代理
-    ├── detect/     条件请求、哈希、hash_scope
-    ├── validate/   内容嗅探、json_path 断言
+    ├── detect/     条件请求、change_hash（hash_scope + 规范化 JSON）、ContentInspector
+    ├── validate/   内容嗅探、json_path 断言、min_records
     ├── archive/    存档 API 客户端（查版本、下载包）
     └── backfill/   Spring Batch 作业
 ```
@@ -419,3 +462,5 @@ ingest/
 | v0.5 | 2026-12-11 | 迁出数据集专属内容（D00 §0.2）：§1.2 / §2.2 改为按分类描述；§3.1 条件请求改为自动；§3.2、§5.3 改为通用规则；§5.2 改为确定原则；§8.2 环境细节移到 D09；§9.5 估算移到档案；§12 告警改用 `freshness.expected_interval`；§14 迁出 Q1～Q3 |
 | v0.6 | 2026-12-11 | 配合 D03：新版本判断、存档包解包登记改由原始层负责；§3、§6.1、§9.3、§11、§13 同步 |
 | v0.7 | 2026-12-11 | D02-Q4 定稿 |
+| v0.8 | 2026-12-14 | RV01：§1.2 / §2.1 / §2.2 / §3 同步（`change_hash` 由采集层计算、规范化 JSON、向前延伸）；§5 去掉 `on_change`、`partitioned` 限定为按时间分区；§6 新增 `RESOURCE_GONE`、408 归瞬时错误、存档空列表与 404 规则、重试截止与执行前检查、熔断只计瞬时 / 配置错误并加最小样本数和专用探针、新增 §6.4 状态对照；§7 新增 `min_records`；§9 补 URL 变更分段和存档包格式；§11 同步 |
+| v0.9 | 2026-12-14 | RV02：§2.1 任务补 `variant`、`scheduled_at`、`deadline_at`、`blocked_scope`，`blocked` 改为挂起态；§3 / §6 新增 `CONFLICT`；§6.1 `REQUEST_REJECTED` 改按 `request_rejection` 匹配，`list-file-versions` 404 归接口异常；§6.2 截止按 `deadline_at`；§6.3 `degraded` 实时计算、自动退出；新增 §6.5 挂起与恢复；§7 `min_records` 统计口径；§11.1 补 `variant`、`expectedFilenames` |

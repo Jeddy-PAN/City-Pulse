@@ -40,7 +40,7 @@ URL 模板：`https://www.hongkongairport.com/flightinfo-rest/rest/flights/past?
 | 项 | 结论 |
 |---|---|
 | 可查范围 | **D-91 到 D+14**，超出返回 400，错误信息里直接写明范围 【事实】 |
-| 响应结构 | 数组，含**前一天、请求日、后一天**三块，每块有 `date`、`arrival`、`cargo`、`list`、`lastUpdatedTime` 【事实】 |
+| 响应结构 | 数组，按日期分块，每块有 `date`、`arrival`、`cargo`、`list`、`lastUpdatedTime`。除请求日外**可能**带相邻日期的跨日航班块：D-1 请求返回 2～4 块（货运到港还出现 D-2）；更早日期的请求只返回 1 块 【事实】 |
 | 客运到港字段 | `time`、`flight[]`、`status`、`statusCode`、`origin[]`、`baggage`、`hall`、`terminal`、`stand` 【事实】 |
 | 客运离港字段 | `destination[]`、`terminal`、`aisle`、`gate` 等 【事实】 |
 | 货运字段 | 比客运少（无行李转盘、机位等） 【事实】 |
@@ -56,13 +56,13 @@ URL 模板：`https://www.hongkongairport.com/flightinfo-rest/rest/flights/past?
 |---|---|---|
 | 日常 | 每天 06:00 HKT，抓 D-3、D-2、D-1 三个分区 × 4 个资源 = 12 次请求 | 数据更新到前一天；近几天的状态可能还在变 |
 | 定稿 | 每个日期抓满 3 次后定稿（D02 §5.3） | 一个日期依次处于 D-1、D-2、D-3，正好 3 次 |
-| 变化判断 | `hash_scope` 只取 `date == 请求日期` 的那块，并忽略 `lastUpdatedTime` | 整份响应带相邻两天，且 `lastUpdatedTime` 每次都变，全文哈希永远不稳定 |
+| 变化判断 | `hash_scope` 只取 `date == 请求日期` 的那块，并忽略 `lastUpdatedTime`；选出的块按规范化 JSON 计算（D02 §3.2） | 响应可能带相邻日期的块，且 `lastUpdatedTime` 每次都变，全文哈希不稳定 |
 | 首次启用 | 一次性补 D-91 … D-1：91 × 4 = 364 次请求，按 0.5 rps 约 12 分钟 | 回溯上限 91 天 |
 | 补数量 | < 50 MB | 单次约 20～95 KB |
 
 ## 5. 映射要点（给 D04）
 
-- 只取 `date` 与请求日期相同的那一块，其余两块忽略；
+- 只取 `date` 与请求日期相同的那一块，其余块忽略（这些跨日航班在各自日期的请求里也完整出现，样本已核对）；
 - `flight[0]` 作为主航班号，其余作为代码共享列表存入属性；
 - 解析 `status`：得到状态类别（到达 / 起飞 / 预计 / 取消）和实际时间；带 `(dd/mm/yyyy)` 时按该日期，否则按请求日期；
 - `origin` / `destination` 多值时，第一个是始发 / 终到，其余为经停 【推断，待验证】；
@@ -106,6 +106,8 @@ resources:
       select: "$[?(@.date == '{date}')]"
       ignore: [ lastUpdatedTime ]
     validators: [ { expect_content: json } ]
+    request_rejection:                    # 超出 D-91～D+14 的 400 算参数越界，不重试（D02 §6.1）
+      - { status: 400, body_contains: "out of valid range" }
   # passenger_departure / cargo_arrival / cargo_departure 只有 arrival / cargo 参数不同
 ```
 
@@ -122,3 +124,5 @@ resources:
 | 版本 | 日期 | 修改 |
 |---|---|---|
 | v0.1 | 2026-12-11 | 从 R01、D01 v0.5 §3.1 / §7.4 / §10、D02 v0.4 §3.2 / §5.2 / §5.3 / §9.5 迁出 |
+| v0.2 | 2026-12-14 | RV01：修正响应分块描述（不固定 3 块）；变化判断补充规范化 JSON |
+| v0.3 | 2026-12-14 | RV02 #3.2：配置草案新增 `request_rejection` |
