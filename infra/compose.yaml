@@ -1,0 +1,25 @@
+# 本地运行环境（D09 §5）。用法：
+#   cp infra/.env.example infra/.env
+#   docker compose -f infra/compose.yaml up -d db
+name: city-pulse
+
+services:
+  db:
+    image: timescale/timescaledb-ha:pg17   # 自带 TimescaleDB + PostGIS
+    environment:
+      POSTGRES_DB: citypulse
+      POSTGRES_USER: citypulse
+      POSTGRES_PASSWORD: ${CITYPULSE_DB_PASSWORD:?在 infra/.env 里设置}
+    ports:
+      - "5432:5432"
+    volumes:
+      - db-data:/home/postgres/pgdata
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U citypulse -d citypulse"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+  # app：第一段先在 IDE / 命令行里跑，Dockerfile 以后再加（D09 §5）
+
+volumes:
+  db-data:

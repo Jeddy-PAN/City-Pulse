@@ -38,6 +38,17 @@
 
 排查工具：`python3 tools/fetch_samples.py diag` 打印每个源站的证书签发者。采集层对应的规则见 D02 §8。
 
+### 2.1 JDK 与 Maven（2026-12-14 实测）
+
+| 项 | 要求 | 踩过的坑 |
+|---|---|---|
+| JDK | 必须装**开发包** `openjdk-25-jdk-headless`；`java -version` 显示 25 不代表能编译 | 只装了运行时（jre）时，`javac` 不存在，Maven 报 `release version 25 not supported`（缺 `lib/ct.sym`） |
+| 信任库 | Ubuntu 的 JDK 共用 `/etc/ssl/certs/java/cacerts`，由 `update-ca-certificates` 维护，Zscaler 证书加进系统证书库即可；不要用 `keytool` 手动改这个文件 | — |
+| Maven | 统一用 Wrapper `./mvnw`，版本固定在 `.mvn/wrapper/maven-wrapper.properties`（当前 3.9.16） | 生成 Wrapper 时用的 apt Maven 3.8.7 在 Java 25 上会打印 jansi 的 restricted method 警告，不影响构建 |
+| Docker | 用 Docker Desktop 的 WSL integration；出现 `/usr/bin/docker: Input/output error` 时 `wsl --shutdown` 后重启 Docker Desktop | — |
+
+> 上面"本地 JDK 用 keytool 导入"一行只适用于自己下载的 JDK（如 Temurin 压缩包）；用 Ubuntu apt 装的 JDK 按本节处理。
+
 ---
 
 ## 3. 代码骨架与构建
@@ -136,6 +147,19 @@ docker compose -f ../infra/compose.yaml up -d db   # 只起数据库，应用在
 | 测试 | JUnit 5、`spring-modulith-starter-test`、Testcontainers（PostgreSQL 模块，镜像同 §5） | 测试与运行时用同一种数据库 |
 
 Python（第二段）：`uv` + `pyproject.toml`，数据库驱动 psycopg 3。
+
+### 4.1 骨架实际采用的版本（2026-12-14，Maven Central 核对）
+
+| 依赖 | 版本 / 构件 | 说明 |
+|---|---|---|
+| Spring Boot | 4.2.0 | 2026-11-19 发布；Boot 4 的 starter 拆分更细，Flyway 要用 `spring-boot-starter-flyway`，Web 用 `spring-boot-starter-webmvc` |
+| Spring Modulith | 2.2.0 | 与 Boot 4.2 同日发布、配套 |
+| Testcontainers | 2.0.x（Boot BOM 管理） | 构件 `testcontainers-postgresql`，类 `org.testcontainers.postgresql.PostgreSQLContainer`（2.x 新包名，非泛型） |
+| Jackson | 3.x（`tools.jackson`，Boot BOM 管理） | 第 2 步加 YAML 支持时用 `tools.jackson.dataformat:jackson-dataformat-yaml` |
+| ShedLock / zstd-jni / networknt | 第 2、3 步用到时再加 | 不由 Boot 管理，版本写在 `<properties>` |
+
+- Modulith 事件发布表 V1 暂用 `spring.modulith.events.jdbc.schema-initialization.enabled=true` 自建；以后改由 Flyway 管理；
+- 集成测试在没有 Docker 时自动跳过，`ModularityTests` 不需要 Docker。
 
 ---
 

@@ -1,0 +1,27 @@
+spring:
+  application:
+    name: city-pulse
+  datasource:
+    url: ${CITYPULSE_DB_URL}
+    username: ${CITYPULSE_DB_USER}
+    password: ${CITYPULSE_DB_PASSWORD}
+  flyway:
+    locations: classpath:db/migration
+  modulith:
+    events:
+      jdbc:
+        # V1 暂由 Modulith 自建事件发布表；以后改由 Flyway 管理
+        schema-initialization:
+          enabled: true
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus
+
+citypulse:
+  rawstore:
+    backend: local-fs
+    local-fs:
+      root: ${CITYPULSE_RAWSTORE_LOCAL_FS_ROOT:./data}

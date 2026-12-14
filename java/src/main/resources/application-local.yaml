@@ -1,0 +1,11 @@
+# 本机开发：配合 infra/compose.yaml 里的数据库（D09 §5）
+spring:
+  datasource:
+    url: jdbc:postgresql://localhost:5432/citypulse
+    username: citypulse
+    password: ${CITYPULSE_DB_PASSWORD:citypulse-dev}
+
+citypulse:
+  rawstore:
+    local-fs:
+      root: ../data
