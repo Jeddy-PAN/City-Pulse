@@ -138,6 +138,16 @@ class RawStoreIntegrationTests {
         assertThat(timeline(k)).containsExactly("A 0-10");
     }
 
+    @Test
+    void emptyIntervalReturnsNothing() {
+        VersionKey k = key();
+        land(k, 0, "A");
+        land(k, 20, "A");
+
+        assertThat(raw.versions(k, at(10), at(10))).isEmpty();
+        assertThat(raw.versions(k, at(10), at(11))).hasSize(1);
+    }
+
     // ---------------------------------------------------------------- 存储与读取
 
     @Test

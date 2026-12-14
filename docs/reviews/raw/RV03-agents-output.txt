@@ -1,0 +1,186 @@
+# RV03 评审输出：P01 第 3 步实施计划（+ 3a 已落地代码）
+
+- 评审对象：`docs/plans/P01-step3-ingest-rawstore.md` v0.2；3a 已落地代码（`java/src/main/java/hk/citypulse/rawstore/`、`catalog/`、`V2__raw.sql`）
+- 对照文档：D01 v0.9、D02 v0.9、D03 v0.5
+- 验证执行：已运行 `cd java && ./mvnw verify`（51 个测试中 38 个单测与 Modulith 测试全部通过；因沙箱环境无 Docker，13 个 Testcontainers 集成测试被条件跳过）
+
+---
+
+## 一、§3 重点审查逐题结论
+
+### §3.1 去重与调度（P01 §4.1、§2.3）
+1. **多实例 / 重启 / 时钟偏差下的 `idempotency_key` 去重与 `Slots` 漏洞**：
+   主体思路可行，但**多实例定时触发存在跨网格边界抖动漏洞，手动触发也会和网格撞键**（见 `1.1`、`1.2`）：
+   - `every` 用 `floor(now / every) × every` 时，若实例唤醒提前几毫秒（或存在几毫秒负时钟偏差），`09:59:59.995` 会落入 `09:50:00` 旧槽位并跳过当前 `10:00` 槽位；`cron` 若用 `Instant.now()` 作 `scheduled_at`，多实例毫秒差异会直接生成不同 `idempotency_key` 导致去重失效。
+   - `IngestFacade.runNow(resourceId)` 若沿用 `Slots` 槽位计算 `idempotency_key`，会被同周期常规任务吞掉。
+2. **停机重启后是否补生成停机期间的任务？**
+   **只从当前时刻起生成未来任务、不补生成停机期间历史槽位是对的**。对 `overwrite / rolling / cumulative` 资源（如天气），错过时刻的快照在 live URL 上已被覆盖，补发停机期间几十上百个任务只会白打源站；4 个带存档要素由 3c 每晚自动补齐，能见度缺失符合 D02 §5.2 与 D02 §6.5“挂起期间不积压”的约定。唯一可补充的是：重启时若当前周期槽位尚未入库（或刚过 `cron` 几分钟），可按需要触发一次当前槽位（可选，V1 不补也能由下一轮 10 分钟或人工 `runNow` 兜底）。
+3. **`cron` 资源（`immd.daily_passenger` 09:30～12:30）的 `deadline_at` 与 `stop_after_new_content`**：
+   - `deadline_at`：`CronExpression.next(scheduledAt.atZone(zone)).toInstant()` 可以准确算出 `09:30 → 10:30`、`12:30 → 次日 09:30`（注意 `CronExpression.next()` 不能直接传 `Instant`，必须带 `schedule.zone()`；且 `scheduledAt` 必须是逻辑计划时刻）。
+   - `stop_after_new_content: daily`：需按 `schedule.zone()`（HKT）取当地日期比较（避免 00:00～07:59 HKT 与 UTC 跨日错位），且 **`last_new_content_at` 只能由 `LIVE` 模式更新**（不能被 3c 凌晨 02:00 跑昨日存档的 `fetched_at` 污染，见 `1.3`）。
+
+### §3.2 执行流程与事务边界（P01 §2.3）
+1. **事务边界划分是否清晰？HTTP 请求是否脱离了数据库事务？**
+   计划**没有把事务边界写完整**：P01 §2.3 只在最后一行写了 `（同一事务）`，未明确前几步怎么切分、也未把 `UPDATE ops.fetch_task` 写进收尾事务。应当严格分为 3 个短事务，把 `SourceLimiter` 限速和 HTTP GET 放在事务外（见 `2.1`）。
+2. **`land()` 已提交但任务状态未更新时崩溃，`StaleTaskReaper` 捞回重跑是否安全？**
+   **不会产生重复版本或错误数据**：重试时 `fetched_at = t2 > t1`，若上游内容未变则命中 D03 §4.2 规则 1（`SEEN`，只推后 `last_seen_at` 并记一条 `raw.sighting`），若内容已变则命中规则 4（`NEW_VERSION`）。唯一微小副作用是：若第一次恰好是当天首次 `NEW_CONTENT` 而崩溃在更新 `ingest_watermark` 之前，重试拿到 `SEEN` 时不会更新 `last_new_content_at`（导致 `stop_after_new_content` 当天多跑一轮或新鲜度偏旧一轮，不影响数据正确性）。
+3. **`StaleTaskReaper` 的 5 分钟阈值与读取超时（60s / 300s）是否冲突？**
+   **冲突（在 3b 高限速排队时有隐患，在 3c 必然冲突）**（见 `2.2`）：① 3b 流程先把任务标为 `running` 再进 `SourceLimiter` 排队，若一次领取过多任务在限速器里排队加上 60s 读取超时，就可能接近或超过 5 分钟导致同一任务被并发重领；② 3c 存档大包读取超时本身就是 300s（5 分钟）加上解包写库必定超过 5 分钟。
+4. **水位线更新时机（`CONFLICT` 和 `quarantined` 要不要更新？）**：
+   - `NEW_CONTENT`：更新全部水位线（`etag / last_modified / last_change_hash / last_new_content_at / last_success_at`）。
+   - `UNCHANGED`（200 `SEEN` / `EXTENDED` 或 `304`）：更新 `etag / last_modified`（如有新头）与 `last_success_at`，不更新 `last_new_content_at`。
+   - **`CONFLICT` 和 `quarantined`：绝对不能更新 `etag / last_modified / last_change_hash / last_new_content_at`（也不应算 `last_success_at`）**，否则下次会用错误/冲突版本的 ETag 去请求，导致上游返回 304 而卡死在旧状态或假内容上（见 `2.3`）。
+
+### §3.3 结果分类与熔断（P01 §2.2、§2.3）
+1. **`ResultClassifier` 能否覆盖 D02 §6.1 及 JDK HttpClient 异常？**
+   需要补充具体异常映射细节与兜底分支（见 `3.1`）：
+   - `HttpTimeoutException`（含 `HttpConnectTimeoutException`）、`ConnectException`、`SocketException`、`EOFException` → `TRANSIENT_ERROR`；
+   - `SSLHandshakeException`（证书/主机名校验失败）与 `UnresolvedAddressException` / `UnknownHostException` → `CONFIG_ERROR`（注意 `UnresolvedAddressException` 是 `RuntimeException`，需沿 cause 链检查；若 `SSLException` 底层是 `SocketException / EOFException` 握手断连，应归 `TRANSIENT_ERROR`）；
+   - `304` 与 `200` 校验分支不经错误分类，直接交给 `rawstore`；意外的其它 `4xx`（如 `static_file` 返回 `400`）需有不重试的兜底分类。
+2. **探针用 `HEAD` 遇到源站返回 405 时会不会被误判为仍 `down`？**
+   **如果按“仅 2xx/3xx 算成功”就会误判**。很多开放数据 PHP/REST 接口禁用 `HEAD` 并返回 `405 Method Not Allowed`。收到 `405` 说明 DNS、TLS 与 HTTP 服务端均已存活，探针应视 `2xx / 3xx / 405` 为成功（或遇 `405` 回退轻量化 `GET`）（见 `3.2`）。
+3. **`healthy / down` 与“连续失败计数”何时清零？**
+   - 仅当请求得到 `NEW_CONTENT` / `UNCHANGED`（含 304），或 `HealthProbe` 探针成功把 `down` 恢复为 `healthy` 时，清零 `consecutive_failures = 0`；
+   - `REQUEST_REJECTED / RESOURCE_GONE / ACCESS_DENIED / CONTENT_MISMATCH / CONFLICT` **既不递增也不清零** `consecutive_failures`；
+   - `TRANSIENT_ERROR` 递增计数（≥ 10 进 `down`）；`CONFIG_ERROR` 直接进 `down`（见 `3.3`）。
+
+### §3.4 并发与资源
+1. **虚拟线程、HikariCP（默认 10）、源站信号量、`SKIP LOCKED` 批量大小之间会不会等连接？**
+   只要事务边界按 3 个短事务划分（HTTP 与 `SourceLimiter` 不占数据库连接），就不会出现线程拿着连接等 HTTP/限速的情况；但仍需控制 `SKIP LOCKED` 每次领取数量 ≤ 执行器并发度（且远小于 5 分钟限速吞吐量），防止大量任务在 `SourceLimiter` 里挂成 `running` 触发 `StaleTaskReaper` 误判（见 `2.2`、`3.4`）。
+2. **`SourceLimiter` 进程内限速在多实例时翻倍**：
+   计划应显式说明“V1 单实例运行；若以后多实例横向扩展，需按实例数均分 `rate_limit` 或改用分布式限速”（见 `3.4`）。
+
+### §3.5 测试（P01 §2.5）
+1. **临时注册表 + `localhost` JDK HttpServer 与 `CatalogStore` 启动时加载是否兼容？**
+   **兼容**。`CatalogStore` 在 bean 构造时读取 `CatalogProperties`（`CatalogStore.java:31`），而 `@DynamicPropertySource` 在 Spring 上下文创建 `CatalogProperties` 之前执行；只需注意把临时目录与 `HttpServer` 启动放在 `static` 初始化或 `@DynamicPropertySource` 方法体中（不要放到非静态 `@BeforeAll` 导致晚于上下文创建），且各集成测试使用独立测试端口时不要硬编码冲突目录。
+2. **有没有关键路径没测到？**
+   有 5 个关键路径需补入 P01 §2.5（见 `4.1`）：`SlotsTests` 单测、`CONFLICT` / `quarantined` 不改写水位线、`stop_after_new_content: daily` 跨 UTC/HKT 日边界、`StaleTaskReaper` 捞回与超时 `superseded`、`blocked(RESOURCE)` 不受源站探针恢复误放行。
+
+### §3.6 3a 代码抽查
+1. **`RawStoreService.land()` 与 D03 §4.2 / §4.5 一致性**：
+   `TimelineDecider.decide()`（`TimelineDecider.java:26-52`）的规则 0～4 顺序、`c₋ < t` 与 `c₊ > t` 严格不等、`RawRepository.insertResumed()`（`RawRepository.java:185-202`）中 `p′` 的字段和 `derived_from` 复制，**与 D03 §4.2 / §4.5 完全一致**。
+2. **`RawRepository.versions()` 的 `lead()` SQL**：
+   `RawRepository.java:90-102` 先对完整时间线做 `lead(first_seen_at) over (order by first_seen_at, file_id)` 再在外层过滤 `first_seen_at < :to and (next_first is null or next_first > :from)`，区间交集逻辑完全正确；仅建议在 `RawStoreService.versions()` 前置校验 `!from.isBefore(to)` 时直接返回空列表（目前 `versions(k, t, t)` 会命中覆盖 `t` 的版本）。
+3. **`ensureBlob` 先写对象再插 `raw.blob` 的并发行为**：
+   在 PostgreSQL `READ COMMITTED` 下，`insertBlobIfAbsent` 的 `ON CONFLICT (resource_id, sha256) DO NOTHING` 会阻塞等待另一并发事务提交后再由 `orElseGet(() -> findBlobId(...))` 读到已提交记录，**结果正确**（仅当两个不同分区/变体同秒落地相同内容时可能留下一个待清理的孤儿对象）。
+4. **`Times.micros` 是否在所有入口都做了？**
+   **漏了两处**（见 `5.1`）：`RawStoreService.quarantine()` 传入 `insertQuarantine` 的 `req.fetchedAt()` 未截断微秒（`RawStoreService.java:196`、`RawRepository.java:238`），以及 `RawStoreService.versions()` 的 `from` / `to` 未截断微秒（`RawStoreService.java:224-225`）。
+
+### §3.7 3c 计划（P01 §3，简审）
+- **结构相容性**：3a 已在 `RawStore` javadoc、`V2__raw.sql`（`bundle_id` / `member_path` / `location_kind = 'bundle_member'`）、`RawStoreService`（`land()` 拒绝 `ARCHIVE`、`open()` 预留提示）和纯函数 `TimelineDecider` 中完整预留了位置，方向完全相容。**唯一要注意**：`BlobStore` 目前只有 `byte[]` 接口，3c 必须为 `BlobStore` 补 `Path` / `InputStream` 接口以便 `ZipFile` 读取整包（避免违背 D03 §6.1“不把整包读进内存”）。
+- **`samples/` 截取 fixture**：完全可行；从 `samples/13_weather/archive/temperature_en_20261209_daily.zip`（约 120 KB）和 `20230715`/`20200715` 中裁剪出 5～10 个条目（涵盖乱序时间戳、目录条目、两种字典文件名、68 字节空 CSV、重复内容）拼成约 10 KB 的小包放进 `src/test/resources/fixtures/` 即可，勿提交完整月包。
+
+---
+
+## 二、评审意见清单
+
+### 1.1  `Slots` 网格对齐在唤醒提前或时钟偏差时可能跨格，`cron` 未固定计划时刻源头
+- 位置：P01 §2.3 `schedule/`、§4.1
+- 级别：必须改
+- 依据：P01 §2.3 写 `Slots` 为 `floor(now / every) × every`，§4.1 依赖多实例对同一周期生成相同的 `scheduled_at` 来保证 `idempotency_key` 唯一去重。若 `TaskScheduler` 用固定速率调度或节点时钟有毫秒级负偏差，在 `09:59:59.995` 触发时 `floor` 会退回 `09:50:00`（命中上一轮已建键而被去重丢弃，且本轮 `10:00` 漏跑）；同理对 `cron` 任务若拿 `Instant.now()` 当 `scheduled_at`，多实例几乎必然差出几毫秒而生成不同 `idempotency_key`。此外，`every >= 1d` 时基于 UTC epoch 的 `floor` 会对齐到 `08:00 HKT` 而非 `00:00 HKT`。
+- 建议：
+  1. 明确 `IngestScheduler` 对 `cron` 必须使用触发器逻辑计划时刻（如通过 `CronExpression.next(lastScheduled)` 维护逻辑 `scheduledAt`），绝不取 `Instant.now()`；
+  2. 对 `every` 任务，用逻辑槽位推进（触发点安排在 `slot + offset`，或使用 `round` 到最近网格点 / 自适应 `Trigger` 按 `nextSlot + offset` 调度），确保微小早醒/时钟抖动不会跨出当前槽位；在 `Slots` 上注明 `every` 需能整除 1 小时（否则需按 HKT 基准对齐）。
+
+### 1.2  `IngestFacade.runNow(resourceId)` 未规定 `idempotency_key` 和 `deadline_at`，可能被 `Slots` 去重吞掉
+- 位置：P01 §2.2、§2.3 `api/IngestFacade`
+- 级别：必须改
+- 依据：P01 §2.3 未说明手动调用 `IngestFacade.runNow(resourceId)` 时插入 `ops.fetch_task` 的 `scheduled_at`、`idempotency_key` 和 `deadline_at` 如何取值。若也按 `Slots` 对齐网格，在 `10:03` 手动触发会与 `10:00` 的定时任务碰撞 `idempotency_key` 而无法执行。
+- 建议：明确 `runNow` 为手工触发任务，使用独立幂等键（如带 `manual:<uuid>` 或截断到毫秒/微秒的触发时间作为 `idempotency_key`），`deadline_at` 设为 `null`（或下一周期槽位，按手工即时任务语义确定）。
+
+### 1.3  `stop_after_new_content: daily` 需明确 HKT 日期比较与只受 `LIVE` 模式更新
+- 位置：P01 §2.3 流程、§2.4 `ops.ingest_watermark`
+- 级别：必须改
+- 依据：`ops.ingest_watermark` 有 `last_new_content_at`。① 若用 UTC 日期判断“当天已满足”，在 `00:00～07:59 HKT` 会与 `schedule.zone()`（HKT）差一天；② 3c 凌晨 02:00 HKT 补昨日存档产生新版本时，若也把 `last_new_content_at` 设为 02:00 HKT（或未区分 `mode = LIVE`），会误判当日已抓到而跳过白天 09:30 的 live 任务。
+- 建议：在计划与 `V3__ops.sql` 中明确：① `stop_after_new_content: daily` 按 `schedule.zone()` 转换 `LocalDate` 比较；② `ingest_watermark.last_new_content_at` 仅在 `mode = LIVE`（或用单独字段 `last_live_new_content_at`）获得 `NEW_CONTENT` 时更新，不因 `ARCHIVE` 补数改写。
+
+---
+
+### 2.1  `TaskExecutor` 单次执行的 3 段事务边界与 `fetch_task` 更新未写清
+- 位置：P01 §2.3“一次执行的流程”
+- 级别：必须改
+- 依据：P01 §2.3 流程图只在最后一行写 `写 fetch_log、更新水位线、更新源站健康（同一事务）`，未标明领取与 `land()` 的事务边界，也漏了将 `ops.fetch_task` 状态更新并入收尾事务。若实现时不小心在执行方法上加了 `@Transactional`，HTTP GET（60s 超时）和 `SourceLimiter` 排队会一直占用 HikariCP 数据库连接池。
+- 建议：在 P01 §2.3 明确拆成三个短事务、中间网络阶段无连接占用：
+  1. **Tx 1（领取）**：`SKIP LOCKED` 领取 + 标 `running`（或若源站已 `down` / 停止条件已满足，直接在 Tx 1 改成 `blocked(SOURCE)` / `skipped` 并写 `fetch_log`，不占线程去联网），同时读取当前 `watermark`；提交释放连接。
+  2. **事务外（I/O）**：`SourceLimiter.acquire()` → HTTP GET → 内容校验与 `ResultClassifier`。
+  3. **Tx 2（原始层）**：调用 `rawstore.land / recordSighting / quarantine`（`RawStoreService` 自带 `@Transactional`）。
+  4. **Tx 3（收尾）**：在同一事务内 `UPDATE ops.fetch_task`（带条件 `where task_id = :id and status = 'running'`）+ `INSERT ops.fetch_log` + 按规则更新 `ops.ingest_watermark` 与 `ops.source_health`。
+
+### 2.2  `StaleTaskReaper` 5 分钟阈值与 `SourceLimiter` 排队及 3c 300s 存档超时冲突
+- 位置：P01 §2.3 `executor/`、§3.2
+- 级别：必须改
+- 依据：D02 §8.1 规定普通读取超时 60s、存档大包读取超时 **300s（5 分钟）**。当前 P01 §2.3 先 `SKIP LOCKED` 把任务置为 `running` 再进 `SourceLimiter` 排队；一旦批量领取多条任务在限速器排队（如 `0.5 rps` 或 `concurrency = 1`），排队 + 请求就可能接近/超过 5 分钟；到 3c 下载并解包大月包时更会必然超过 5 分钟，导致 `StaleTaskReaper` 把仍在执行的任务重置为 `failed`，引发同一任务并发双跑。
+- 建议：
+  1. `TaskExecutor` 每次 `SKIP LOCKED` 领取数量不超过可用执行槽位，且尽量按源站可并发数控制/不在 `running` 里长时间干等；
+  2. 把 `StaleTaskReaper` 阈值从固定 5 分钟放宽或拆成租约字段 `lease_until`（如 3b `live` 设 5～10 分钟，3c `archive` 设 15～20 分钟，或执行中刷新 `updated_at` 心跳）；
+  3. 收尾事务更新 `ops.fetch_task` 时加 `where status = 'running'` 检查影响行数，若已被 Reaper 捞走则放弃覆盖状态。
+
+### 2.3  需明确 `CONFLICT` 与 `quarantined` 不得更新水位线
+- 位置：P01 §2.3 流程、§2.4 `ops.ingest_watermark`
+- 级别：必须改
+- 依据：P01 §2.3 未写不同结果对 `ops.ingest_watermark` 的更新规则。若 `200` 内容校验失败（如 CDN 返回维护 HTML 并带了 `ETag`）后进 `quarantined`，或者 `rawstore.land()` 返回 `CONFLICT`（原始层保留了旧版本而拒绝了新内容），此时若把响应头里的 `ETag` / `Last-Modified` / `change_hash` 写入 `ingest_watermark`，下次请求就会拿那份被拒绝内容的 `ETag` 去条件请求并拿回 `304`，导致永久错过正确内容。
+- 建议：在 P01 §2.3 明文约定：仅 `NEW_CONTENT` 更新全量水位线字段；`UNCHANGED`（200 看到/延伸 或 304）仅更新 `etag / last_modified / last_success_at`（不更新 `last_new_content_at`）；**`CONFLICT`、`quarantined` 与所有失败结果均不得修改 `etag / last_modified / last_change_hash / last_new_content_at`**。
+
+---
+
+### 3.1  `ResultClassifier` 需补齐 JDK `HttpClient` / `RestClient` 异常链分类与未覆盖 4xx 兜底
+- 位置：P01 §2.3 `classify/ResultClassifier`
+- 级别：必须改
+- 依据：`RestClient` 底层使用 JDK `HttpClient`：
+  1. `UnresolvedAddressException`（JDK `HttpClient` DNS 解析失败常抛出）继承自 `IllegalArgumentException`（非 `IOException`），若只抓 `IOException` / `RestClientException` 会漏成未捕获异常；
+  2. `SSLHandshakeException` / `SSLException` 既可能是证书/域名验证失败（应归 `CONFIG_ERROR`），也可能是握手期间网络闪断（底层 cause 为 `SocketException` / `EOFException`，应归 `TRANSIENT_ERROR`）；
+  3. 3b 对 `static_file` 仅列了 `404/410`、`401/403`、`408/429`，若意外遇到其他 `4xx`（如 `400` / `405`）没有明确归类，不能落入 `TRANSIENT_ERROR` 盲目重试。
+- 建议：明确 `ResultClassifier` 按异常 cause 链判断：① `HttpTimeoutException` / `ConnectException` / `SocketException` / `EOFException` / `ClosedChannelException` → `TRANSIENT_ERROR`；② `SSLException` 若 cause 含 `SocketException` / `EOFException` → `TRANSIENT_ERROR`，否则（含 `CertPathValidatorException`、`SSLPeerUnverifiedException`）→ `CONFIG_ERROR`；③ `UnresolvedAddressException` / `UnknownHostException` → `CONFIG_ERROR`；④ 其余未预期 `4xx` 归为不重试的告警终态（如 `REQUEST_REJECTED` 并记 warn 日志，绝不进重试）。
+
+### 3.2  `HealthProbe` 发 `HEAD` 遇 `405 Method Not Allowed` 会误判源站仍 `down`
+- 位置：P01 §2.3 `health/HealthProbe`
+- 级别：必须改
+- 依据：开放数据动态接口（包括已按 `static_file` 归类的 `opendata.php?dataType=LTMV`、统计处 `get.php` 等）常不支持 `HEAD` 而返回 `405`。若 `HealthProbe` 只把 `2xx/3xx` 当探针成功，这类源站一旦因网络抖动进入 `down`，之后每 15 分钟发 `HEAD` 都会一直拿 `405` 导致**永远恢复不了**。
+- 建议：明确 `HealthProbe` 对选定资源（优先选无查询参数的静态资源 URL，并在 `sources` 或选定规则中避开已知 404 URL）发 `HEAD`，收到 `2xx / 3xx / 405`（非 `5xx / 429` 且 TLS/DNS 通过）即判探针成功（或遇 `405` 时用轻量化 `GET` 复验）。
+
+### 3.3  `SourceHealth` 连续失败计数清零规则与 `ResourceConfig.validators` 扩展未写进计划
+- 位置：P01 §2.2、§2.3 `health/SourceHealth`；`ResourceConfig.java`
+- 级别：建议改
+- 依据：
+  1. P01 §2.3 未写清 `consecutive_failures` 何时清零、何时不改（如 `CONTENT_MISMATCH` / `ACCESS_DENIED` / `RESOURCE_GONE` / `CONFLICT` 按 D02 §6.3 不计入源站健康，既不递增也不能把之前累积的 9 次 `503` 清零；而 `HealthProbe` 恢复 `healthy` 时必须把 `consecutive_failures` 清零，否则下次 1 次失败就又回 `down`）。
+  2. 抽查 `ResourceConfig.java:9-10` 与 `CatalogConfigReader.java:218-232`，目前 `catalog` 模块尚未解析 YAML 中的 `validators`（`datasets/hko.regional_weather/dataset.yaml` 已配了 `validators: [ { expect_content: csv } ]`），3b 范围表里未提及需在 `catalog` 补出 `validators` 类型化字段。
+- 建议：在 P01 §2.3 明确写出计数清零/保持规则，并在 §2.2 范围表中补上“扩展 `catalog.api.ResourceConfig` 支持 `validators`（含 `snapshot` 的 `CSV` 默认 `min_records = 1`）”。
+
+### 3.4  `SourceLimiter` 进程内限速的并发协调与多实例说明缺失
+- 位置：P01 §2.3 `ratelimit/`、`executor/`
+- 级别：建议改
+- 依据：P01 §4.1 以“多实例”为前提论证去掉 ShedLock，但 `SourceLimiter`（令牌桶 + 信号量）是 JVM 进程内的，多实例时实际对源站限速会乘以实例数；同时若多实例下配置变更由重启触发，多实例需保证一致性。
+- 建议：在 P01 §2.3 / §4 说明 `SourceLimiter` 为进程内限速（V1 单实例运行；多实例部署时需按实例数下调 `rate_limit` 或在 V2 改用集中式限速）；并要求 `IngestProperties` 的执行并发度配合 `SKIP LOCKED` 小批量领取，避免虚拟线程无限制领取后全部卡在信号量里等待。
+
+---
+
+### 4.1  P01 §2.5 缺少 `Slots` 单测与 4 个关键失败/边界集成路径
+- 位置：P01 §2.5
+- 级别：建议改
+- 依据：对照 D02 v0.9 与 P01 §2.3，目前 §2.5 测试表遗漏了：① `SlotsTests`（网格对齐、`every` 边界前后 1ms、与偏移叠加）；② `CONFLICT` 与 `quarantined` 不更新水位线的验证（特别是先拿合法 ETag 再遇维护页 HTML 后不覆盖 ETag）；③ `stop_after_new_content: daily` 在 HKT/UTC 跨日边界与重试期间已满足条件变 `skipped`；④ `StaleTaskReaper` 捞回与超时转 `superseded`；⑤ `blocked(RESOURCE)` 不受源站探针恢复影响，及 `IngestFacade.resume(resourceId)` 恢复动作。
+- 建议：在 P01 §2.5 补充 `SlotsTests` 单测及上述集成测试用例；测试尽量通过显式调用触发与调度器方法驱动，避免依赖长时间 `Thread.sleep` 导致 CI 脆弱。
+
+---
+
+### 5.1  3a 代码抽查：`Times.micros` 在 `quarantine` 和 `versions` 入口漏调用
+- 位置：`RawStoreService.java:196, 224-225`、`RawRepository.java:238`
+- 级别：建议改
+- 依据：`Times.micros()` 的注释（`Times.java:11`）明确写明“PostgreSQL timestamptz 只到微秒；先截断，否则同一时刻的比较会因精度不同而失效”。目前 `land()` 和 `recordSighting()` 都调用了 `Times.micros`，但 `quarantine()` 存 `req.fetchedAt()` 与 `versions(key, from, to)` 传 `from / to` 时未截断微秒；另外 `versions(key, from, to)` 在 `from >= to`（空区间 `[t, t)`）时，SQL `first_seen_at < :to and next_first > :from` 仍会返回覆盖 `t` 的那条记录，不符合半开区间 `[from, to)` 语义。
+- 建议：在 `RawStoreService.quarantine()` 对 `fetchedAt` 调 `Times.micros`；在 `RawStoreService.versions()` 对 `from`、`to` 调 `Times.micros`，并在 `!from.isBefore(to)` 时直接返回 `List.of()`。
+
+### 5.2  3c 计划需明确为 `BlobStore` 增加 `Path` / `InputStream` 读取接口
+- 位置：P01 §3.2、§4.4；`BlobStore.java`
+- 级别：建议改
+- 依据：3a 的 `BlobStore` 仅提供 `put(String, byte[])` 与 `get(String) -> byte[]`。若 3c `landBundle` 和 `forEachNewMember` 继续沿用 `byte[]`，就不得不把近 20 MB（以后可能更大）的存档月包整包读入堆内存，与 D03 §6.1“遍历是流式的，不把整包读进内存”及 `ZipFile` 随机读取要求冲突。
+- 建议：在 P01 §3.2（及 §4.4）补记：3c 实施时为 `BlobStore` 增加基于文件/流的接口（例如 `put(String key, Path file)` 与 `openZip(String key)` / 落临时文件给 `ZipFile` 用），仅保留单文件 `RawStore` API 的 `byte[]` 简化。
+
+---
+
+## 三、§4 差异逐条结论
+
+| 编号 | 差异项 | 结论 | 说明 / 条件 |
+|---|---|---|---|
+| **4.1** | 日常采集不用 ShedLock，靠 `idempotency_key` 唯一约束去重 + `Slots` 网格对齐 | **有条件同意** | 条件：① `cron` 任务的 `scheduled_at` 必须取逻辑触发时刻，不能取 `Instant.now()`；② `every` 调度点须避开网格临界抖动（不让早醒毫秒退回上一格），并明确 `IngestFacade.runNow` 使用独立键不与网格碰撞（见意见 `1.1`、`1.2`）。 |
+| **4.2** | 3b 只有 `healthy / down`，暂不做 `degraded` | **同意** | 3b 仅运行 `hko` 单源站，连续失败熔断 + 专用探针已足够防护；接第二个源站或需要平滑降级时再补，符合 V1 轻量化演进。 |
+| **4.3** | 3c 补数不用 Spring Batch，改用按天循环 + `raw.bundle` 断点 | **同意** | 首批天气存档量级可控，自建按天循环 + `raw.bundle(status, last_committed_seq)` 更简单透明，避免早期引入 `BATCH_*` 元数据表和重启状态包袱。 |
+| **4.4** | `RawStore` 接口内容用 `byte[]`（代替流） | **有条件同意** | 单文件 `land` / `open` / `quarantine` 在 KB～数 MB 量级下同意用 `byte[]`；条件是 **3c 的 `landBundle` / `forEachNewMember` 与底层 `BlobStore` 必须走 `Path` / 流式 + `ZipFile`**，不可把整包存档 ZIP 读入 `byte[]`（见意见 `5.2`）。 |

@@ -187,7 +187,10 @@ class RawStoreService implements RawStore {
 
     @Override
     @Transactional
-    public QuarantineResult quarantine(QuarantineRequest req) {
+    public QuarantineResult quarantine(QuarantineRequest original) {
+        QuarantineRequest req = new QuarantineRequest(original.resourceId(), original.datasetId(), original.reason(),
+                original.sniffedType(), original.content(), Times.micros(original.fetchedAt()),
+                original.requestUrl(), original.httpStatus());
         String sha = Sha256.hex(req.content());
         String storageKey = KeyLayout.quarantine(req.datasetId(), req.resourceId(), req.fetchedAt(), sha,
                 req.sniffedType());
@@ -222,6 +225,11 @@ class RawStoreService implements RawStore {
     @Override
     @Transactional(readOnly = true)
     public List<RawFileView> versions(VersionKey key, Instant from, Instant to) {
-        return repo.versions(key, from, to);
+        Instant f = Times.micros(from);
+        Instant t = Times.micros(to);
+        if (!f.isBefore(t)) {
+            return List.of();   // [from, to) 为空区间（RV03 #5.1）
+        }
+        return repo.versions(key, f, t);
     }
 }
