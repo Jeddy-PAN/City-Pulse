@@ -9,6 +9,7 @@ import hk.citypulse.catalog.api.Classification;
 import hk.citypulse.catalog.api.ResourceConfig;
 import hk.citypulse.catalog.api.Schedule;
 import hk.citypulse.catalog.api.SourceConfig;
+import hk.citypulse.catalog.api.Validators;
 import hk.citypulse.catalog.api.Variant;
 import hk.citypulse.catalog.internal.CatalogSnapshot.DatasetEntry;
 import hk.citypulse.catalog.internal.CatalogSnapshot.ResourceEntry;
@@ -189,6 +190,10 @@ public final class CatalogConfigReader {
                 zone(text(s, "tz"), at, problems),
                 strings(s.path("partitions")),
                 "daily".equals(text(s, "stop_after_new_content")));
+        if (schedule.every() != null && !dividesHour(schedule.every())) {
+            problems.add(at + ": every 必须能整除 1 小时（如 5m、10m、15m、30m、1h），当前 " + s.path("every").asString()
+                    + "（P01 §2.8.1：计划时刻对齐网格）");
+        }
 
         BackfillConfig backfill = null;
         if (r.has("backfill")) {
@@ -228,7 +233,39 @@ public final class CatalogConfigReader {
                 schedule,
                 Durations.parse(r.path("freshness").path("expected_interval").asString()),
                 backfill,
-                variants);
+                variants,
+                validators(r.path("validators"), classification.shape(), r.path("format").asString()));
+    }
+
+    /** 合并 validators 数组；snapshot 的 CSV 默认 min_records = 1（D02 §7）。 */
+    private static Validators validators(JsonNode array, Classification.Shape shape, String format) {
+        String expect = null;
+        Integer minRecords = null;
+        Long minSize = null;
+        String recordsPath = null;
+        for (JsonNode v : array.values()) {
+            if (v.has("expect_content")) {
+                expect = v.path("expect_content").asString();
+            }
+            if (v.has("min_records")) {
+                minRecords = v.path("min_records").asInt();
+            }
+            if (v.has("min_size")) {
+                minSize = (long) v.path("min_size").asInt();
+            }
+            if (v.has("records_path")) {
+                recordsPath = v.path("records_path").asString();
+            }
+        }
+        if (minRecords == null && shape == Classification.Shape.SNAPSHOT && "csv".equals(format)) {
+            minRecords = 1;
+        }
+        return new Validators(expect, minRecords, minSize, recordsPath);
+    }
+
+    private static boolean dividesHour(java.time.Duration every) {
+        long ms = every.toMillis();
+        return ms > 0 && ms <= 3_600_000L && 3_600_000L % ms == 0;
     }
 
     // ---------------------------------------------------------------- 跨文件检查

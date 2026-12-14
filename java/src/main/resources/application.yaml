@@ -24,6 +24,15 @@ citypulse:
     root: ${CITYPULSE_CATALOG_ROOT:../datasets}
     contracts-root: ${CITYPULSE_CONTRACTS_ROOT:../contracts/catalog}
     git-commit: ${GIT_COMMIT:}
+  ingest:
+    # 默认不启动调度循环；本机开发在 application-local.yaml 打开（P01 §2.3）
+    enabled: false
+    tick: 5s
+    concurrency: 4
+    lease-live: 10m
+    read-timeout: 60s
+    failure-threshold: 10
+    probe-interval: 15m
   rawstore:
     backend: local-fs
     local-fs:

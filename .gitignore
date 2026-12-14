@@ -12,6 +12,7 @@ samples/**
 *.jks
 .env
 .env.*
+!.env.example
 
 # ---- Java ----
 target/

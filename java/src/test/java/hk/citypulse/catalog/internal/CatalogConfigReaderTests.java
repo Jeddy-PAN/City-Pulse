@@ -45,6 +45,23 @@ class CatalogConfigReaderTests {
     }
 
     @Test
+    void snapshotCsvDefaultsToOneRecord() {
+        ResourceConfig temperature = resource(reader.read(REPO_DATASETS), "hko.regional_weather.temperature");
+
+        assertThat(temperature.validators().expectContent()).isEqualTo("csv");
+        assertThat(temperature.validators().minRecords()).isEqualTo(1);
+    }
+
+    @Test
+    void rejectsEveryNotDividingHour(@TempDir Path root) throws IOException {
+        write(root, VALID_SOURCES, dataset("hko", "{ every: 7m }", ""));
+
+        assertThatThrownBy(() -> reader.read(root))
+                .isInstanceOf(CatalogConfigException.class)
+                .hasMessageContaining("every 必须能整除 1 小时");
+    }
+
+    @Test
     void sameConfigGivesSameHash() {
         assertThat(reader.read(REPO_DATASETS).contentHash()).isEqualTo(reader.read(REPO_DATASETS).contentHash());
     }

@@ -1,6 +1,14 @@
 # 本机开发：配合 infra/compose.yaml 里的数据库（D09 §5）
+# 数据库密码只放在 infra/.env（不入库），这里按 properties 格式导入，与 compose 共用同一个值。
+# 工作目录是 java/（./mvnw spring-boot:run），所以路径是 ../infra/.env。
 spring:
+  config:
+    import: optional:file:../infra/.env[.properties]
   datasource:
     url: jdbc:postgresql://localhost:5432/citypulse
     username: citypulse
-    password=[REDACTED_PASSWORD]
+    password: ${CITYPULSE_DB_PASSWORD}
+
+citypulse:
+  ingest:
+    enabled: true

@@ -6,7 +6,7 @@ import java.util.List;
 /**
  * 资源：采集的最小单位（D01 §2.3）。
  * <p>
- * 只放采集层第一段需要的字段；{@code hash_scope}、{@code finalize}、{@code validators} 等
+ * 只放采集层需要的字段；{@code hash_scope}、{@code finalize} 等
  * 已在配置和 JSON Schema 中定义，用到时再加类型化字段。
  *
  * @param url         {@code access = STATIC_FILE} 时有值
@@ -26,10 +26,12 @@ public record ResourceConfig(
         Schedule schedule,
         Duration expectedInterval,
         BackfillConfig backfill,
-        List<Variant> variants) {
+        List<Variant> variants,
+        Validators validators) {
 
     public ResourceConfig {
         variants = List.copyOf(variants);
+        validators = validators == null ? Validators.NONE : validators;
     }
 
     /** 主变体的语言；没有声明变体时为 {@code default}（D01 §2.3）。 */

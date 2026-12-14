@@ -6,7 +6,7 @@
 | 日期 | 2026-12-14 |
 | 依据 | D01 v0.9、D02 v0.9、D03 v0.5、D09 v0.1 |
 | 范围 | 3a 原始层核心（✅ 已完成）、3b live 采集、3c 存档补齐 |
-| 状态 | 3a 完成；3b、3c 已评审（RV03），待实施 |
+| 状态 | 3a 完成；3b 代码已写，待本机验证；3c 待实施 |
 
 > 实施计划只写"这一步怎么落地"：拆分、文件、表、测试、验收。设计规则以 D 文档为准；实施中如果改了设计，回写对应 D 文档并在本文"与设计的差异"里记录。
 
@@ -17,7 +17,7 @@
 | 子步骤 | 目标 | 联网 | 状态 |
 |---|---|---|---|
 | 3a | 原始层：时间线规则、BlobStore、raw 表、事件 | 否 | ✅ 2026-12-14，51 个测试通过 |
-| 3b | 采集 live 数据：调度、执行、重试、熔断，天气 5 个资源每 10 分钟抓一次 | 是 | 待实施 |
+| 3b | 采集 live 数据：调度、执行、重试、熔断，天气 5 个资源每 10 分钟抓一次 | 是 | 代码已写，待验证 |
 | 3c | 存档补齐：下载日包 / 月包，按时间线规则落地，每晚补前一天 | 是 | 待实施 |
 
 每个子步骤结束时：`./mvnw verify` 全部通过 → 提交 → 再进入下一步。
@@ -50,7 +50,7 @@
 | 做 | 依据 |
 |---|---|
 | `V3__ops.sql`（§2.4） | D02 §2、§11.3 |
-| HTTP 客户端：`RestClient` + JDK HttpClient；超时、代理、User-Agent | D02 §8 |
+| HTTP 客户端：JDK HttpClient（不包 RestClient，§4.6）；超时、代理、User-Agent | D02 §8 |
 | 按源站限速：每源站一个令牌桶（rps）+ 信号量（concurrency） | D01 §2.1 |
 | 调度：按 catalog 为每个 active 资源动态注册定时任务，生成任务时算 `deadline_at` | D02 §2.1、§10 |
 | 执行器：`FOR UPDATE SKIP LOCKED` 领取任务；虚拟线程执行 | D02 §10 |
@@ -128,6 +128,7 @@ ingest/
 | `ops.fetch_log` | log_id、task_id、resource_id、source_id、attempt、started_at、duration_ms、http_status、result、landing_outcome、bytes、file_id、error | 每一次请求一行，包括 304 和失败 |
 | `ops.ingest_watermark` | resource_id、variant、partition_key、etag、last_modified、last_change_hash、last_new_content_at、**last_live_new_content_at**、last_success_at | 条件请求和新鲜度；更新规则见 §2.8.3 |
 | `ops.source_health` | source_id、state、since、consecutive_failures、last_probe_at、reason | 熔断状态，重启后保留 |
+| `ops.resource_pause` | resource_id、reason、config_key、paused_at | 资源级暂停（RESOURCE_GONE / ACCESS_DENIED）；config_key 变了自动解除（D02 §6.5） |
 | `ops.shedlock` | ShedLock 标准表 | 只给 3c 的每晚任务和维护任务用（§4.1） |
 
 ### 2.5 测试
@@ -180,15 +181,19 @@ select resource_id, result, count(*) from ops.fetch_log group by 1, 2 order by 1
 
 #### 2.8.1 计划时刻与去重
 
-| 资源 | 触发 | `scheduled_at` | `idempotency_key` | `deadline_at` |
-|---|---|---|---|---|
-| `every`（须整除 1 小时） | 网格点 + 固定偏移 `offset`（默认 0，3b 实测后定） | `round((now − offset) / every) × every`，取**最近**网格点 | `resource\|variant\|live\|\|scheduled_at` | `scheduled_at + every` |
-| `cron` | Spring cron 触发 | `CronExpression.next(now − 1min)`，在 now ±1 分钟内才采用；否则记 warn 并跳过 | 同上 | `CronExpression.next(scheduled_at)`（按 `schedule.zone()`） |
-| `runNow` 手动 | 立即 | now（截断到微秒） | `manual:<uuid>` | 空 |
-| 启动时 | 立即检查当前网格点 / 最近 cron 点的任务是否存在，不存在就插入 | 同上 | 同上 | 同上 |
+实现时把"按触发时刻算格子"改成了**调度循环每 5 秒插入"当前格子"**（v0.4）：每次 tick 都算一遍当前格子并插入，已存在就被唯一约束跳过。这样提前几毫秒唤醒只会重复插入上一格（无害），下一次 tick 就补上本格，不需要 RV03 #1.1 建议的 `round`，也不依赖每个资源单独的定时器。
 
-- 网格按 epoch 计算；`every` 整除 1 小时，所以与时区无关；
-- 停机期间的网格点**不补**（D02 §6.5 不积压），有存档的要素由 3c 补。
+| 资源 | `scheduled_at` | `idempotency_key` | `deadline_at` |
+|---|---|---|---|
+| `every`（须整除 1 小时） | `floor((now − offset) / every) × every`（`offset` 默认 0） | `resource\|variant\|live\|\|scheduled_at` | `scheduled_at + every` |
+| `cron` | `(now − 2 分钟, now]` 内的所有 cron 时刻（按 `schedule.zone()`） | 同上 | 下一个 cron 时刻 |
+| `runNow` 手动 | now（截断到微秒） | `manual:<uuid>` | 空 |
+| 恢复（探针 / resume） | now | `recover:<uuid>` | now + expected_interval |
+
+- 计划时刻只由配置和时间决定，与实例无关，所以多实例同时 tick 也只插入一次；
+- 启动后第一次 tick 立即执行，当前格子马上就有任务（RV03 §3 补充 1）；
+- 停机期间的格子**不补**（D02 §6.5 不积压），有存档的要素由 3c 补；cron 停机超过 2 分钟错过的时刻也不补；
+- 源站 down、资源暂停时不生成新任务。
 
 #### 2.8.2 单次执行与事务
 
@@ -284,7 +289,9 @@ Tx3 收尾（短事务）
 | 4.2 | D02 §6.3 有 `degraded` | 3b 只有 `healthy` / `down` | 单源站用不上 | 接第二个源站时补 |
 | 4.3 | D02 §9.4 补数用 Spring Batch | 简单的按天循环 + `raw.bundle` 断点 | 天气 7 天～1 年的量用不上 Batch | 3c 完成后改 D02 §9.4 |
 | 4.4 | D03 §9 内容用流 | 单文件接口用 `byte[]`；**存档包走文件路径**（3c） | 单个文件 KB～MB 级；存档月包可达 20 MB，不能整包进内存（RV03 #5.2） | 已回写 D03 v0.5；3c 完成后补存档部分 |
-| 4.5 | D02 §2.1 任务字段 | 增加 `lease_until`、`lease_token`；水位线增加 `last_live_new_content_at` | RV03 #2.2、#1.3 | 3b 完成后回写 D02 §2.1、§2.2 |
+| 4.5 | D02 §2.1 任务字段 | 增加 `lease_until`、`lease_token`；水位线增加 `last_live_new_content_at`；新增 `ops.resource_pause` | RV03 #2.2、#1.3 | 3b 完成后回写 D02 §2.1、§2.2、§6.5 |
+| 4.6 | D02 §8 `RestClient` + JDK HttpClient | 直接用 JDK HttpClient | 分类要看原始异常类型（§2.8.4），RestClient 会再包一层 `ResourceAccessException`；且每个请求要自己处理 304 和非 2xx | 3b 完成后回写 D02 §8 |
+| 4.7 | D02 §10 每资源注册定时任务 | 单一调度循环（每 5 秒）生成当前格子 | 配置变更不用重新注册；提前唤醒不漏格（§2.8.1） | 3b 完成后回写 D02 §10 |
 
 ---
 
@@ -293,5 +300,6 @@ Tx3 收尾（短事务）
 | 版本 | 日期 | 修改 |
 |---|---|---|
 | v0.1 | 2026-12-14 | 初稿：3a 已完成部分 + 3b、3c 计划 |
+| v0.4 | 2026-12-14 | 3b 实现：§2.8.1 改为调度循环生成当前格子（取代 round）；§2.4 加 `ops.resource_pause`；§4 新增 4.6（不用 RestClient）、4.7（单一调度循环） |
 | v0.3 | 2026-12-14 | RV03：新增 §2.8 实施约定（计划时刻与去重、事务与租约、水位线规则、异常分类、源站健康）；§2.2 加 validators；§2.4 加租约字段和 last_live_new_content_at；§2.5 补 5 组测试；§3.2 BlobStore 文件接口；§4 新增 4.5、改 4.4 |
 | v0.2 | 2026-12-14 | §4.1 补前提：`every` 的计划时刻对齐网格，否则多实例下唯一约束去重失效；§2.3 新增 `Slots`；§2.7 相位风险同步 |
