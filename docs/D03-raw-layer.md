@@ -3,8 +3,8 @@
 | 项目 | 内容 |
 |---|---|
 | 文档编号 | D03 |
-| 版本 | v0.5（初稿） |
-| 日期 | 2026-12-11 |
+| 版本 | v0.6（初稿） |
+| 日期 | 2026-12-15 |
 | 上游文档 | D00 总体架构（ADR-004）、D02 采集层 |
 | 下游文档 | D04 处理层、D05 数据模型、D09 部署与运维 |
 | 状态 | 初稿，待评审 |
@@ -205,7 +205,7 @@ p 或 n 不存在时，对应的比较自动成立。
 | `fetched_at`、`request_url` | 下载信息 |
 | `status` | `landing` / `complete`（§6.1） |
 | `last_committed_seq` | 已提交的最后一个成员序号，用于断点续跑 |
-| `counts` | 成员统计（按批累加）：数据文件数、新版本数、向前延伸数、拆分数、冲突数、"看到"数、无效数、字典数、无法识别数 |
+| 计数列 | 成员统计（按批累加）：`data_files`、`new_versions`、`extended`、`split`、`conflict`、`seen`、`invalid`、`dictionary`、`unknown`。拆成 9 个整数列而不是一个 JSON 字段，每批用 `set x = x + :n` 原子累加（V4__bundle.sql） |
 | `affected_from` / `affected_to` | 受影响区间（按批累加，§7） |
 | `time_range` | 包内数据成员的 `archived_at` 范围 |
 
@@ -268,7 +268,7 @@ p 或 n 不存在时，对应的比较自动成立。
 2. 用**随机读取**方式打开包：`LocalFsBlobStore` 直接对存储文件用 `ZipFile`；其他实现先下载到本地临时文件。读中央目录，按 §6.2 分类，数据成员按 `(archived_at, member_path)` 排序并编号 `seq = 1, 2, …`（**包内条目本身不按时间排序**，样本已确认）；
 3. 跳过 `seq ≤ last_committed_seq` 的成员，其余逐个处理：解压、算 `sha256`、调 `inspector`：
    - 无效 → 登记 `bundle_member(kind = invalid)` 并计数，**不进时间线**（否则会出现 A → 空 → A 这种假变化）；
-   - 有效 → 按 §4.2 落地；新版本写 `raw.file`（`location_kind = bundle_member`）和 `bundle_member`；看到 / 向前延伸只计数；冲突登记 `raw.file(conflict = true)`；
+   - 有效 → 按 §4.2 落地；新版本写 `raw.file`（`location_kind = bundle_member`）和 `bundle_member`；看到 / 向前延伸只计数；冲突登记 `raw.file(conflict = true)` 并计数，**不写 `bundle_member`**（`bundle_member` 只放新版本，`forEachNewMember` 不会读到冲突内容）；存档成员不记 `raw.sighting`（§5.7）；
 4. 字典成员登记为 schema 版本线索（D01 §5.1）；无法识别的成员登记并告警；
 5. **每 1,000 个成员提交一批**：同一事务里写入这批的清单，把这批的计数和受影响区间**累加**进 `raw.bundle.counts`、`affected_from/to`，更新 `last_committed_seq`；
 6. 最后一批的事务里把包标为 `complete`，并发**一个** `RawBundleLanded`（§7）。
@@ -349,8 +349,11 @@ p 或 n 不存在时，对应的比较自动成立。
 
 ```java
 public interface BlobStore {
-    void put(String key, InputStream data, long size, BlobMetadata meta); // key 已存在且内容相同 → 视为成功
-    InputStream get(String key);
+    void put(String key, byte[] data);                  // 单个文件；key 已存在且内容相同 → 视为成功
+    void put(String key, Path source, String sha256);   // 存档包：复制本地文件，校验 sha256，不读进内存
+    byte[] get(String key);
+    Optional<Path> localPath(String key);               // 本地实现直接给 ZipFile 打开；对象存储实现返回空
+    void copyTo(String key, Path target);               // 对象存储实现：先下载到临时文件再打开
     Optional<BlobMetadata> head(String key);
     Stream<String> list(String prefix);      // 只给维护任务用（孤儿清理、巡检）
     void delete(String key);                 // 只给隔离区过期和孤儿清理用
@@ -406,7 +409,8 @@ Key 只是给人看的位置，**程序一律通过清单表定位**，不解析
 public interface RawStore {
     LandingResult land(LandingRequest req);              // live / refetch：NEW_CONTENT / UNCHANGED / CONFLICT
     BundleLandingResult landBundle(BundleLandingRequest req, ContentInspector inspector);
-    void recordSighting(VersionKey key, Instant seenAt); // 304
+    boolean hasCompleteBundle(String resourceId, String period, String bundleTimestamp); // 补数时跳过已完成的包
+    void recordSighting(VersionKey key, Instant seenAt, RawMode mode); // 304
     QuarantineResult quarantine(QuarantineRequest req);  // CONTENT_MISMATCH
 
     RawContent open(FileId id);                          // 解压后的原始字节流 + 元信息
@@ -556,3 +560,4 @@ zstd 的 Java 实现用 `zstd-jni`（D09 §4）。
 | v0.3 | 2026-12-14 | RV01：§4 重写时间线规则（新增向前延伸、拆分、不变式、排序与锁）；§5 新增 `raw.sighting`、`start_uncertain`、`invalid` 成员；§6 改为 ZipFile 随机读取、跳过目录条目、兼容两种字典文件名、无效成员不进时间线；`change_hash` 改由调用方计算（`ContentInspector`）；§7、§8.2、§9、§10、§13 同步 |
 | v0.4 | 2026-12-14 | RV02：§4 新增规则 0（同刻冲突）、不变式 I2 与唯一约束、不变式论证；拆分改按版本键查确认、c₋/c₊ 严格不等、p′ 元信息与 `derived_from`；§5 `raw.sighting` 改键、新增 `conflict`、`raw.bundle.status` / `last_committed_seq` / 受影响区间；§6.1 断点续跑与按批累加、`expectedFilenames`；§7 事件补 `variant` / `partition_key` / `affected_range`，新增 `RawTimelineAdjusted`；§9 / §10 / §13 / §14 同步 |
 | v0.5 | 2026-12-14 | 第 3a 步代码落地：§5 表结构以 V2__raw.sql 为准；§9 接口 V1 差异——内容用 `byte[]`、`recordSighting` 带 mode、`landBundle` / `forEachNewMember` 在 3c 加入；`land()` 只接受 live / refetch |
+| v0.6 | 2026-12-15 | 第 3c 步代码落地（P01 §4.4、4.10、4.11）：§5.3 计数拆成 9 列，表结构以 V4__bundle.sql 为准；§6.1 冲突成员不写 `bundle_member`、存档成员不记 sighting；§8.1 `BlobStore` 单文件用 `byte[]`、存档包用文件路径（`put(key, Path)`、`localPath`、`copyTo`），`head` / `list` 留给维护任务时再加；§9 加 `hasCompleteBundle`。`BundleLandingRequest` 带本地文件路径，`ContentInspector` 由 ingest 实现 |

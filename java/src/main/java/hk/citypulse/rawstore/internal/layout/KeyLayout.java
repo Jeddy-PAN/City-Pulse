@@ -16,6 +16,7 @@ import java.util.regex.Pattern;
  * 存储 key 布局（D03 §8.2）。key 只给人看，程序一律通过清单表定位。
  * <pre>
  * raw/&lt;dataset&gt;/&lt;resource&gt;/&lt;variant&gt;/dt=YYYY-MM-DD/&lt;HHmmss&gt;_&lt;sha12&gt;.&lt;ext&gt;[.zst]
+ * bundles/&lt;dataset&gt;/&lt;resource&gt;/period=&lt;D|M&gt;/&lt;YYYYMMDD&gt;_&lt;sha12&gt;.zip
  * quarantine/&lt;dataset&gt;/&lt;resource&gt;/dt=YYYY-MM-DD/&lt;HHmmss&gt;_&lt;sha12&gt;.&lt;sniffed&gt;.zst
  * </pre>
  */
@@ -33,6 +34,12 @@ public final class KeyLayout {
         return "raw/" + datasetId + "/" + key.resourceId() + "/" + key.variant()
                 + "/dt=" + dt + "/" + TIME.format(local) + "_" + sha256.substring(0, 12)
                 + "." + ext(format) + codec.suffix();
+    }
+
+    public static String bundle(String datasetId, String resourceId, String period, String bundleTimestamp,
+                                String sha256) {
+        return "bundles/" + datasetId + "/" + resourceId + "/period=" + period + "/" + bundleTimestamp + "_"
+                + sha256.substring(0, 12) + ".zip";
     }
 
     public static String quarantine(String datasetId, String resourceId, Instant fetchedAt, String sha256, String sniffedType) {

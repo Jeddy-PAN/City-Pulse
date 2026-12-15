@@ -3,8 +3,8 @@
 | 项目 | 内容 |
 |---|---|
 | 文档编号 | D02 |
-| 版本 | v0.9 |
-| 日期 | 2026-12-11 |
+| 版本 | v0.11 |
+| 日期 | 2026-12-15 |
 | 上游文档 | D00 总体架构、D01 数据集注册表 |
 | 相关档案 | `docs/datasets/`、`docs/reference/sources.md`、D09 §2 |
 | 下游文档 | D03 原始层、D06 事件与调度 |
@@ -75,13 +75,14 @@ public interface SourceConnector {
 | `variant` | 语言变体；没有变体为 `default`（D01 §2.3） |
 | `mode` | live / archive / refetch |
 | `partition_key` | 分区参数，例如航班的 `date=2026-12-10`，存档包的时间戳 `20230701`；静态文件为空 |
-| `idempotency_key` | `resource_id + variant + mode + partition_key + scheduled_at`，同一键只执行一次 |
-| `scheduled_at` | 计划执行时间 |
+| `idempotency_key` | 定时任务：`resource_id + variant + mode + partition_key + scheduled_at`，有唯一约束，同一键只插入一次（多实例去重靠它，§10）；手动任务 `manual:<uuid>`、恢复任务 `recover:<uuid>`，不参与去重 |
+| `scheduled_at` | 计划时刻，**只由配置和时间决定、与实例无关**：`every` 对齐到网格 `floor(now / every) × every`（`every` 必须整除 1 小时）；cron 取触发时刻本身（§10） |
 | `deadline_at` | 重试截止时间，**生成任务时算好**：固定间隔 = `scheduled_at + every`；cron = `CronExpression.next(scheduled_at)`；补数作业、首次分区回溯为空（§6.2） |
 | `status` | `pending → running`；可重试的失败回到 `failed`（等待重试）；**挂起态** `blocked`（带 `blocked_scope`，恢复后回 `pending` 或 `superseded`，§6.5）；终态：`succeeded / unchanged / conflict / skipped / superseded / quarantined / dead`（对照见 §6.4） |
 | `blocked_scope` | `SOURCE`（源站暂停）/ `RESOURCE`（资源暂停）；只在 `blocked` 时有值 |
 | `attempts` / `next_attempt_at` | 重试控制 |
-| `job_id` | 属于哪个补数作业（日常任务为空） |
+| `lease_until` / `lease_token` | 执行租约：领取时写入（live 10 分钟），执行中每 60 秒续租；租约过期的 `running` 任务被回收为 `failed`。收尾时按 `lease_token` 比对，被回收过的执行只记日志、不改状态 |
+| `job_id` | 预留，V1 为空。存档补数**不走** `ops.fetch_task`：补数的单位是"包"，状态、断点、计数都在 `raw.bundle`（D03 §5.3），结果由 `BackfillReport` 返回并写日志 |
 
 ### 2.2 水位线
 
@@ -95,7 +96,19 @@ public interface SourceConnector {
 | `partitioned` | 每个分区的最新哈希 + 已抓次数 + 是否已定稿（§5.3） |
 | 存档补数 | 已完成的最早 / 最晚周期 |
 
-水位线写在 `ops.ingest_watermark`，和抓取日志在同一事务内更新。水位线里的哈希只是缓存，**版本是否为新以原始层的版本时间线为准**（D03 §4）。
+水位线写在 `ops.ingest_watermark`，和抓取日志在同一事务内更新。更新规则：
+
+| 结果 | ETag / Last-Modified | 内容哈希 | 最后新内容时间 | 最后 live 新内容时间 | 最后成功时间 |
+|---|---|---|---|---|---|
+| NEW_CONTENT（live） | 更新 | 更新 | 更新 | 更新 | 更新 |
+| NEW_CONTENT（refetch / 存档） | 不改 | 不改 | 更新 | 不改 | 不改 |
+| UNCHANGED（200 看到 / 向前延伸，或 304） | 有新值才更新 | 不改 | 不改 | 不改 | 更新 |
+| CONFLICT、quarantined、所有失败 | **不改** | **不改** | 不改 | 不改 | 不改 |
+
+- 冲突和隔离的内容即使带了 ETag 也不能写进水位线，否则下次条件请求会拿到 304，一直卡在错误状态（RV03 #2.3）；
+- `stop_after_new_content: daily` 只看"最后 live 新内容时间"，按资源时区的日期判断，存档补数不会让当天的 live 抓取提前停止（RV03 #1.3）。
+
+水位线里的哈希只是缓存，**版本是否为新以原始层的版本时间线为准**（D03 §4）。
 
 ---
 
@@ -151,7 +164,7 @@ public interface SourceConnector {
 时间轴 ────┤
            └── ≤ 昨天 ───────────── ARCHIVE 补数：保证完整（只限 backfill=archive 的资源）
 
-每晚 02:00 HKT：每日补齐任务
+每晚 02:00 HKT 之后（当时应用没在运行，则启动后第一次 tick 补跑）：每日补齐任务；锁名 nightly-archive:<日期>，一天只跑一次
   对每个 backfill=archive 的资源：
     1. 按天查询 list-file-versions（昨天），取 timestamps-zip
     2. 下载昨天的日包
@@ -267,7 +280,7 @@ public interface SourceConnector {
 - **挂起期间调度器不为该资源（`RESOURCE`）或该源站下所有资源（`SOURCE`）生成新任务**，避免停机期间积压；
 - **恢复触发**：
   - `SOURCE`：探针成功（§6.3），只放行 `blocked_scope = SOURCE` 的任务，资源级暂停不受影响；
-  - `RESOURCE`：① 启动同步配置时发现该资源的关键配置（`url`、`url_template`、`params`、`source`）哈希变了，自动解除；② `IngestFacade.resume(resourceId)` 手动解除；
+  - `RESOURCE`：① 发现该资源的关键配置（`url`、`url_template`、`params`、`source`）哈希变了，自动解除；② `IngestFacade.resume(resourceId)` 手动解除。暂停记录在 `ops.resource_pause`（含暂停时的配置哈希），调度器每次生成任务时比对；
 - **恢复时怎么补**：已过 `deadline_at` 的挂起任务一律 `superseded`，再按资源类型补一轮：
 
 | 资源 | 补什么 |
@@ -305,7 +318,19 @@ public interface SourceConnector {
 3. 代理可配置（`HTTPS_PROXY` / `NO_PROXY`）；
 4. 每个源站独立限速和并发（D01 §7.1）；
 5. 请求头带项目标识的 User-Agent；
-6. 超时：连接 10 秒、读取 60 秒，存档大包读取 300 秒。
+6. 超时：连接 10 秒、读取 60 秒，存档大包读取 300 秒；
+7. 客户端直接用 JDK `HttpClient`（HTTP/1.1，跟随重定向，系统代理），**不包 Spring `RestClient`**：结果分类要看原始异常类型（`HttpTimeoutException`、`SSLException` 的 cause 链等），`RestClient` 会再包一层；304 和非 2xx 也要逐个处理，不需要它的转换器。
+
+异常和状态码的分类：
+
+| 输入（沿 cause 链查找） | 结果 |
+|---|---|
+| `HttpTimeoutException`、`ConnectException`、`SocketException`、`EOFException`、`ClosedChannelException` | TRANSIENT_ERROR |
+| `SSLException` 且 cause 链含 `SocketException` / `EOFException`（握手时断线） | TRANSIENT_ERROR |
+| 其他 `SSLException`（证书、主机名） | CONFIG_ERROR |
+| `UnresolvedAddressException`（不是 `IOException` 子类）、`UnknownHostException` | CONFIG_ERROR |
+| 未预期的其他异常 | TRANSIENT_ERROR + error 日志（有限重试后 dead） |
+| 401 / 403 → ACCESS_DENIED；static_file 的 404 / 410 → RESOURCE_GONE；408 / 429 / 5xx → TRANSIENT_ERROR；其他 4xx → REQUEST_REJECTED（不重试） | — |
 
 ### 8.2 运行环境里的 HTTPS 代理
 
@@ -350,10 +375,11 @@ public interface SourceConnector {
 
 ### 9.4 补数作业
 
-- 用 Spring Batch 实现，参数为 `(resource_id, from, to)`；
-- 一个 chunk = 一个存档包（一天或一个月）；
-- 支持断点续跑：已经完成的包跳过；
-- 补数和日常采集用**不同的并发配额**，补数不能挤占实时采集。
+- **不用 Spring Batch**：按天循环 + `raw.bundle` 断点，入口 `IngestFacade.backfill(resource_id, from, to)`，同步执行；一次最多 366 天，`to` 必须早于今天（HKT）；
+- 一个处理单位 = 一个存档包（一天或一个月）；月包在当月每天的版本列表里都会出现，按 `(period, timestamp)` 去重，只下载一次；
+- 支持断点续跑：已经完成的包跳过（`hasCompleteBundle`），中途失败的包由原始层从 `last_committed_seq` 续跑；单天或单包失败记入报告，其余照常完成；
+- 补数和日常采集用**不同的并发配额**：补数在单独的虚拟线程上跑，不占 live 的执行槽；限速按 `datagovhk_archive` 源站；
+- 存档成员的判断（`ContentInspector`）：`change_hash` = sha256（`hash_scope` 以后再做），按 `validators` 判无效（如只有表头的空 CSV）。
 
 ### 9.5 补数量估算
 
@@ -365,13 +391,18 @@ public interface SourceConnector {
 
 | 场景 | 机制 |
 |---|---|
-| 日常采集 | 启动时根据 catalog，用 `SchedulingConfigurer` / `TaskScheduler` 给每个资源**动态注册**定时任务（cron 或固定间隔）；catalog 配置变化时取消旧任务、重新注册；多实例下用 ShedLock 的 `LockingTaskExecutor` 保证同一任务只执行一次。调度器只负责**生成 FetchTask** |
-| 任务执行 | 执行器从 `ops.fetch_task` 领取 `pending` 任务（`FOR UPDATE SKIP LOCKED`），按源站配额并发执行 |
-| 存档每日补齐 | 每晚 02:00 HKT（§4） |
-| 补数 | 手动或接口触发的 Spring Batch 作业 |
+| 日常采集 | **单一调度循环**（默认每 5 秒一次 tick），每次 tick 依次：回收过期租约 → 续租 → 源站探针 → 生成任务 → 派发。生成任务时为每个 active 资源插入"当前格子"的任务：`every` 取 `floor(now / every) × every`，cron 取 `(now − 2 分钟, now]` 内的触发时刻；已存在就被 `idempotency_key` 唯一约束跳过 |
+| 任务执行 | 执行器从 `ops.fetch_task` 领取到期任务（`FOR UPDATE SKIP LOCKED`，每次领取数 ≤ 空闲执行槽），在虚拟线程上执行，按源站配额限速 |
+| 存档每日补齐 | 每晚 02:00 HKT 之后（§4），由调度循环检查是否到点，在后台执行；多实例用 `ops.shedlock` 表加锁 |
+| 补数 | 手动或接口触发（§9.4） |
 | 元数据同步 | 每天一次（D01 §4.2） |
 
-> 不用 `@Scheduled` 注解：它写死在代码里，没法按 catalog 中每个资源的配置生成任务。
+- **为什么不用 ShedLock**：计划时刻只由配置和时间决定，与实例无关，多实例同时 tick 也只插入一条；唯一约束对重放天然幂等。每晚补齐和维护任务需要锁，但**不引入 ShedLock 库**：在 `ops.shedlock` 表上用一条 `insert … on conflict … where lock_until <= now` 实现，表结构与 ShedLock 兼容，以后可直接换成库；
+- **为什么不给每个资源注册定时器**：catalog 变化时不用取消重注册；某次提前几毫秒唤醒只会重复插入上一格（被唯一约束跳过），下一次 tick 就补上本格，不会漏格；
+- 启动后第一次 tick 立即执行，当前格子马上就有任务；停机期间的格子**不补**（§6.5 不积压），有存档的资源由每晚补齐覆盖；
+- 源站 down、资源暂停时不生成新任务；
+- 一次执行分三段短事务：领取 → （事务外）限速 + HTTP + 校验 → 原始层落地（rawstore 自带事务）→ 收尾（任务状态 + 抓取日志 + 水位线 + 源站健康）。HTTP 和限速等待期间不占数据库连接；
+- 限速是进程内的：**V1 单实例运行**；多实例部署时按实例数下调 `rate_limit`，或改集中式限速。
 
 调度和执行分开，好处是：任务可见、可重放；以后拆服务时，执行器可以单独扩容。
 
@@ -435,7 +466,7 @@ ingest/
     ├── detect/     条件请求、change_hash（hash_scope + 规范化 JSON）、ContentInspector
     ├── validate/   内容嗅探、json_path 断言、min_records
     ├── archive/    存档 API 客户端（查版本、下载包）
-    └── backfill/   Spring Batch 作业
+    └── backfill/   按天补数、每晚补齐
 ```
 
 ---
@@ -444,7 +475,7 @@ ingest/
 
 | 编号 | 问题 | 建议 |
 |---|---|---|
-| D02-Q4 | HTTP 客户端选型 | ✅ 已定：Spring `RestClient` + JDK HttpClient（D09 §4） |
+| D02-Q4 | HTTP 客户端选型 | ✅ 已定：JDK HttpClient（v0.10 起不再包 `RestClient`，§8.1） |
 | — | 上游推送、MQ | 后期，不在 V1 |
 
 > 原 D02-Q1（航班定稿）迁到 `aahk.flight`，D02-Q2 / Q3（天气轮询、补数范围）迁到 `hko.regional_weather`，均已定。
@@ -464,3 +495,5 @@ ingest/
 | v0.7 | 2026-12-11 | D02-Q4 定稿 |
 | v0.8 | 2026-12-14 | RV01：§1.2 / §2.1 / §2.2 / §3 同步（`change_hash` 由采集层计算、规范化 JSON、向前延伸）；§5 去掉 `on_change`、`partitioned` 限定为按时间分区；§6 新增 `RESOURCE_GONE`、408 归瞬时错误、存档空列表与 404 规则、重试截止与执行前检查、熔断只计瞬时 / 配置错误并加最小样本数和专用探针、新增 §6.4 状态对照；§7 新增 `min_records`；§9 补 URL 变更分段和存档包格式；§11 同步 |
 | v0.9 | 2026-12-14 | RV02：§2.1 任务补 `variant`、`scheduled_at`、`deadline_at`、`blocked_scope`，`blocked` 改为挂起态；§3 / §6 新增 `CONFLICT`；§6.1 `REQUEST_REJECTED` 改按 `request_rejection` 匹配，`list-file-versions` 404 归接口异常；§6.2 截止按 `deadline_at`；§6.3 `degraded` 实时计算、自动退出；新增 §6.5 挂起与恢复；§7 `min_records` 统计口径；§11.1 补 `variant`、`expectedFilenames` |
+| v0.10 | 2026-12-14 | 回写 3b 实施（P01 §4.1、4.5～4.7）：§2.1 幂等键分定时 / 手动 / 恢复，计划时刻对齐网格，新增租约字段；§2.2 水位线更新规则；§6.5 资源暂停记录在 `ops.resource_pause`；§8.1 改用 JDK HttpClient 并加异常分类表；§10 改为单一调度循环、不用 ShedLock、三段事务、V1 单实例；D02-Q4 同步 |
+| v0.11 | 2026-12-15 | 回写 3c 实施（P01 §4.3、4.8、4.9）：§2.1 补数不走任务表；§4 每晚补齐启动后补跑、按日期加锁；§9.4 不用 Spring Batch，改为按天循环 + `raw.bundle` 断点；§10 每晚补齐用 `ops.shedlock` 表锁、不引入 ShedLock 库；§13 同步；修订记录顺序更正 |

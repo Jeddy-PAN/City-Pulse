@@ -15,6 +15,10 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
  * @param leaseRenew       执行中续租的间隔
  * @param failureThreshold 连续瞬时错误多少次后源站 down
  * @param probeInterval    源站 down 时探针间隔
+ * @param archiveBaseUrl   DATA.GOV.HK 历史存档 API（D02 §9.1）
+ * @param archiveReadTimeout 存档包下载的读取超时（D02 §8.1）
+ * @param nightlyHour      每晚补齐前一天存档的时刻（HKT 整点，D02 §4）；负数表示不跑
+ * @param adminApi         是否开放 /admin/ingest 接口（只在本机开发打开，没有鉴权）
  */
 @ConfigurationProperties("citypulse.ingest")
 public record IngestProperties(
@@ -32,7 +36,11 @@ public record IngestProperties(
         Duration retryMax,
         int maxRetries,
         int failureThreshold,
-        Duration probeInterval) {
+        Duration probeInterval,
+        String archiveBaseUrl,
+        Duration archiveReadTimeout,
+        Integer nightlyHour,
+        boolean adminApi) {
 
     public IngestProperties {
         tick = or(tick, Duration.ofSeconds(5));
@@ -50,6 +58,10 @@ public record IngestProperties(
         maxRetries = maxRetries > 0 ? maxRetries : 6;
         failureThreshold = failureThreshold > 0 ? failureThreshold : 10;
         probeInterval = or(probeInterval, Duration.ofMinutes(15));
+        archiveBaseUrl = archiveBaseUrl == null || archiveBaseUrl.isBlank()
+                ? "https://app.data.gov.hk/v1/historical-archive" : archiveBaseUrl;
+        archiveReadTimeout = or(archiveReadTimeout, Duration.ofSeconds(300));
+        nightlyHour = nightlyHour == null ? 2 : nightlyHour;
     }
 
     private static Duration or(Duration value, Duration fallback) {

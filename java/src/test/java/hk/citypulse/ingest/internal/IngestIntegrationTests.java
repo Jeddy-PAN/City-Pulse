@@ -1,18 +1,21 @@
 package hk.citypulse.ingest.internal;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import hk.citypulse.TestcontainersConfiguration;
 import hk.citypulse.catalog.api.CatalogQuery;
 import hk.citypulse.catalog.api.ResourceConfig;
+import hk.citypulse.ingest.api.BackfillReport;
 import hk.citypulse.ingest.api.IngestFacade;
 import hk.citypulse.ingest.internal.Model.ClaimedTask;
 import hk.citypulse.ingest.internal.Model.Completion;
 import hk.citypulse.ingest.internal.Model.NewTask;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.UncheckedIOException;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
@@ -20,6 +23,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.Map;
@@ -29,6 +33,8 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 import java.util.function.Predicate;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIf;
@@ -80,6 +86,8 @@ class IngestIntegrationTests {
     @DynamicPropertySource
     static void catalogRoot(DynamicPropertyRegistry registry) {
         registry.add("citypulse.catalog.root", CATALOG::toString);
+        registry.add("citypulse.ingest.archive-base-url",
+                () -> "http://localhost:" + SERVER.getAddress().getPort() + "/archive");
     }
 
     @AfterAll
@@ -256,6 +264,73 @@ class IngestIntegrationTests {
         assertThat(status(first.taskId())).isEqualTo("succeeded");
     }
 
+    // ---------------------------------------------------------------- 存档补数（P01 §3）
+
+    @Test
+    void backfillDownloadsEachPackageOnceAndSkipsCompleted() throws IOException {
+        String id = "test.ingest.archived";
+        String dir = "http%3A%2F%2Flocalhost%2F/";
+        byte[] zip = zip(dir, "",
+                dir + "20260701-0010-archived.csv", "Date,T\n202607010010,A\n",
+                dir + "20260701-0000-archived.csv", "Date,T\n202607010010,A\n",
+                dir + "20260701-0020-archived.csv", "Date,T\n202607010020,B\n",
+                dir + "20260701-0030-archived.csv", "Date,T\n",                      // 只有表头：无效
+                dir + "2021-05-19-data-dictionary.pdf", "pdf");
+        // 月包：7 月每一天的版本列表都指向同一个包
+        ROUTES.put("/archive/list-file-versions", ex -> new Resp(200, Map.of("Content-Type", "application/json"),
+                """
+                {"timestamps-zip": ["20260701"],
+                 "data-files": [{"period": "M", "timestamp": "20260701", "filename": "x-202607.zip"}]}
+                """.getBytes(StandardCharsets.UTF_8)));
+        ROUTES.put("/archive/get-file", ex -> new Resp(200, Map.of("Content-Type", "application/zip"), zip));
+        LocalDate from = LocalDate.of(2026, 7, 1);
+        LocalDate to = LocalDate.of(2026, 7, 2);
+
+        BackfillReport first = facade.backfill(id, from, to);
+
+        assertThat(first.failures()).isEmpty();
+        assertThat(first.packages()).isEqualTo(1);
+        assertThat(first.newVersions()).isEqualTo(2);
+        assertThat(first.seen()).isEqualTo(1);
+        assertThat(first.invalid()).isEqualTo(1);
+        assertThat(HITS.get("/archive/list-file-versions").get()).isEqualTo(2);
+        assertThat(HITS.get("/archive/get-file").get()).isEqualTo(1);
+        assertThat(count("select count(*) from raw.file where resource_id = ?", id)).isEqualTo(2);
+
+        BackfillReport again = facade.backfill(id, from, to);
+
+        assertThat(again.packages()).isZero();
+        assertThat(again.skipped()).isEqualTo(1);
+        assertThat(HITS.get("/archive/get-file").get()).isEqualTo(1);
+        assertThatThrownBy(() -> facade.backfill(id, LocalDate.now(hk.citypulse.shared.time.Hkt.ZONE),
+                LocalDate.now(hk.citypulse.shared.time.Hkt.ZONE))).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void jobLockIsTakenOncePerName() {
+        Instant t = now();
+
+        assertThat(repo.tryLock("test-lock", t, t.plus(Duration.ofHours(1)), "a")).isTrue();
+        assertThat(repo.tryLock("test-lock", t.plusSeconds(60), t.plus(Duration.ofHours(2)), "b")).isFalse();
+        assertThat(repo.tryLock("test-lock", t.plus(Duration.ofHours(1)), t.plus(Duration.ofHours(3)), "b")).isTrue();
+    }
+
+    private static byte[] zip(String... nameContent) {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (ZipOutputStream out = new ZipOutputStream(bytes)) {
+            for (int i = 0; i < nameContent.length; i += 2) {
+                out.putNextEntry(new ZipEntry(nameContent[i]));
+                if (!nameContent[i].endsWith("/")) {
+                    out.write(nameContent[i + 1].getBytes(StandardCharsets.UTF_8));
+                }
+                out.closeEntry();
+            }
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+        return bytes.toByteArray();
+    }
+
     // ---------------------------------------------------------------- 工具
 
     private static Completion done(ClaimedTask t) {
@@ -353,6 +428,10 @@ class IngestIntegrationTests {
                     hosts: [localhost]
                     rate_limit: { rps: 50, concurrency: 2 }
                     tls_profile: default
+                  - id: stub_archive
+                    hosts: [localhost]
+                    rate_limit: { rps: 50, concurrency: 2 }
+                    tls_profile: default
                 """);
         StringBuilder ds = new StringBuilder("""
                 dataset:
@@ -380,6 +459,17 @@ class IngestIntegrationTests {
                         validators: [ { expect_content: csv } ]
                     """.formatted(r[0], r[1], port, r[0], r[2]));
         }
+        ds.append("""
+                  - id: test.ingest.archived
+                    source: stub
+                    url: http://localhost:%d/archived.csv
+                    format: csv
+                    classification: { shape: snapshot, publication: overwrite, access: static_file, backfill: archive }
+                    schedule: { every: 10m }
+                    freshness: { expected_interval: 10m }
+                    backfill: { via: stub_archive, earliest: 2020-01-01 }
+                    validators: [ { expect_content: csv } ]
+                """.formatted(port));
         Path dir = Files.createDirectories(root.resolve("test.ingest"));
         Files.writeString(dir.resolve("dataset.yaml"), ds.toString());
     }

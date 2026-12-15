@@ -12,3 +12,5 @@ spring:
 citypulse:
   ingest:
     enabled: true
+    # /admin/ingest 运维接口（run-now / resume / backfill），没有鉴权，只在本机打开
+    admin-api: true

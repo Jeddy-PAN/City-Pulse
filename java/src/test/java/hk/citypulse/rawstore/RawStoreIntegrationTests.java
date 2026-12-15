@@ -4,6 +4,18 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import hk.citypulse.TestcontainersConfiguration;
+import hk.citypulse.rawstore.api.BundleLandingRequest;
+import hk.citypulse.rawstore.api.BundleLandingResult;
+import hk.citypulse.rawstore.api.ContentInspector;
+import hk.citypulse.rawstore.api.RawBundleLanded;
+import hk.citypulse.rawstore.api.RawContent;
+import hk.citypulse.shared.hash.Sha256;
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
 import hk.citypulse.rawstore.api.LandingOutcome;
 import hk.citypulse.rawstore.api.LandingRequest;
 import hk.citypulse.rawstore.api.LandingResult;
@@ -34,7 +46,8 @@ import org.springframework.test.context.event.RecordApplicationEvents;
 import org.testcontainers.DockerClientFactory;
 
 /** 原始层落地、读取、事件（D03）。需要 Docker，没有时自动跳过。 */
-@SpringBootTest(properties = "citypulse.rawstore.local-fs.root=" + RawStoreIntegrationTests.ROOT)
+@SpringBootTest(properties = {"citypulse.rawstore.local-fs.root=" + RawStoreIntegrationTests.ROOT,
+        "citypulse.rawstore.bundle-batch-size=2"})
 @Import(TestcontainersConfiguration.class)
 @RecordApplicationEvents
 @EnabledIf("dockerAvailable")
@@ -185,6 +198,105 @@ class RawStoreIntegrationTests {
         VersionKey k = key();
         assertThatThrownBy(() -> raw.land(request(k, 0, "A", RawMode.ARCHIVE)))
                 .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    // ---------------------------------------------------------------- 存档包（D03 §6）
+
+    @Test
+    void bundleExtendsLiveVersionAndAddsMissedOne() throws IOException {
+        VersionKey k = key();
+        land(k, 5, "B");
+        Path zip = zip(DIR, "",                                   // 目录条目：跳过
+                DIR + "20261211-1003-a.csv", "B",                // 条目故意乱序
+                DIR + "20261211-0958-a.csv", "A",
+                DIR + "20261211-1000-a.csv", "A",
+                DIR + "20261211-1001-a.csv", "#header only",     // 无效：不进时间线
+                DIR + "20250312-0000-data-dictionary.pdf", "pdf",
+                DIR + "2021-05-19-data-dictionary.pdf", "pdf",
+                DIR + "readme.txt", "?");
+
+        BundleLandingResult r = raw.landBundle(bundle(k, zip), INSPECT);
+
+        assertThat(timeline(k)).containsExactly("A -2-0", "B 3-5");
+        assertThat(r.alreadyComplete()).isFalse();
+        assertThat(r.counts().dataFiles()).isEqualTo(4);
+        assertThat(r.counts().newVersions()).isEqualTo(1);
+        assertThat(r.counts().seen()).isEqualTo(1);
+        assertThat(r.counts().extended()).isEqualTo(1);
+        assertThat(r.counts().invalid()).isEqualTo(1);
+        assertThat(r.counts().dictionary()).isEqualTo(2);
+        assertThat(r.counts().unknown()).isEqualTo(1);
+        assertThat(jdbc.sql("select count(*) from raw.bundle_member where bundle_id = :b").param("b", r.bundleId())
+                .query(Long.class).single()).isEqualTo(5);
+        assertThat(events.stream(RawBundleLanded.class)).singleElement().satisfies(e -> {
+            assertThat(e.affectedFrom()).isEqualTo(at(-2));
+            assertThat(e.affectedTo()).isEqualTo(at(5));
+            assertThat(e.timeFrom()).isEqualTo(at(-2));
+            assertThat(e.timeTo()).isEqualTo(at(3));
+        });
+
+        BundleLandingResult again = raw.landBundle(bundle(k, zip), INSPECT);
+        assertThat(again.alreadyComplete()).isTrue();
+        assertThat(again.counts()).isEqualTo(r.counts());
+        assertThat(events.stream(RawBundleLanded.class)).hasSize(1);
+        assertThat(raw.hasCompleteBundle(k.resourceId(), "D", "20261211")).isTrue();
+    }
+
+    /** 中途失败后续跑：已提交的批次不重放，结果与一次跑完相同（D03 §6.1）。批大小在本类设为 2。 */
+    @Test
+    void bundleResumesFromLastCommittedBatch() throws IOException {
+        VersionKey k = key();
+        Path zip = zip(DIR + "20261211-1004-a.csv", "E", DIR + "20261211-1000-a.csv", "A",
+                DIR + "20261211-1003-a.csv", "D", DIR + "20261211-1001-a.csv", "B",
+                DIR + "20261211-1002-a.csv", "C");
+        AtomicInteger calls = new AtomicInteger();
+        ContentInspector failing = b -> {
+            if (calls.incrementAndGet() == 3) {
+                throw new IllegalStateException("boom");
+            }
+            return INSPECT.inspect(b);
+        };
+
+        assertThatThrownBy(() -> raw.landBundle(bundle(k, zip), failing)).hasMessage("boom");
+        assertThat(jdbc.sql("select status || ':' || last_committed_seq from raw.bundle where resource_id = :r")
+                .param("r", k.resourceId()).query(String.class).single()).isEqualTo("landing:2");
+        assertThat(timeline(k)).containsExactly("A 0-0", "B 1-1");
+
+        BundleLandingResult r = raw.landBundle(bundle(k, zip), INSPECT);
+
+        assertThat(timeline(k)).containsExactly("A 0-0", "B 1-1", "C 2-2", "D 3-3", "E 4-4");
+        assertThat(r.counts().dataFiles()).isEqualTo(5);
+        assertThat(r.counts().newVersions()).isEqualTo(5);
+        List<String> members = new ArrayList<>();
+        raw.forEachNewMember(r.bundleId(), (RawContent c) -> members.add(new String(c.bytes(), StandardCharsets.UTF_8)));
+        assertThat(members).containsExactly("A", "B", "C", "D", "E");
+    }
+
+    static final String DIR = "https%3A%2F%2Fexample.org%2F/";
+
+    /** 存档成员：以 # 开头的当作只有表头的空文件。 */
+    static final ContentInspector INSPECT = b -> b.length > 0 && b[0] == '#'
+            ? ContentInspector.Inspection.invalid("header only")
+            : ContentInspector.Inspection.valid(Sha256.hex(b));
+
+    static BundleLandingRequest bundle(VersionKey k, Path zip) {
+        return new BundleLandingRequest(k, "test.raw", "D", "20261211", zip, at(30),
+                "https://example.org/get-file?time=20261211", Set.of("a.csv"), null);
+    }
+
+    /** 参数依次为 条目名、内容；条目名以 / 结尾的是目录条目。 */
+    static Path zip(String... nameContent) throws IOException {
+        Path file = Files.createTempFile("bundle-", ".zip");
+        try (ZipOutputStream out = new ZipOutputStream(Files.newOutputStream(file))) {
+            for (int i = 0; i < nameContent.length; i += 2) {
+                out.putNextEntry(new ZipEntry(nameContent[i]));
+                if (!nameContent[i].endsWith("/")) {
+                    out.write(nameContent[i + 1].getBytes(StandardCharsets.UTF_8));
+                }
+                out.closeEntry();
+            }
+        }
+        return file;
     }
 
     // ---------------------------------------------------------------- 工具

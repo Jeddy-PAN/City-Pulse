@@ -1,5 +1,8 @@
 package hk.citypulse.rawstore.internal;
 
+import hk.citypulse.rawstore.api.BundleLandingRequest;
+import hk.citypulse.rawstore.api.BundleLandingResult;
+import hk.citypulse.rawstore.api.ContentInspector;
 import hk.citypulse.rawstore.api.LandingOutcome;
 import hk.citypulse.rawstore.api.LandingRequest;
 import hk.citypulse.rawstore.api.LandingResult;
@@ -15,6 +18,7 @@ import hk.citypulse.rawstore.api.RawStore;
 import hk.citypulse.rawstore.api.RawTimelineAdjusted;
 import hk.citypulse.rawstore.api.VersionKey;
 import hk.citypulse.rawstore.internal.blob.BlobStore;
+import hk.citypulse.rawstore.internal.bundle.BundleLander;
 import hk.citypulse.rawstore.internal.codec.Codec;
 import hk.citypulse.rawstore.internal.layout.KeyLayout;
 import hk.citypulse.rawstore.internal.manifest.RawRepository;
@@ -29,6 +33,7 @@ import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Consumer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.context.ApplicationEventPublisher;
@@ -49,12 +54,14 @@ class RawStoreService implements RawStore {
     private final RawRepository repo;
     private final BlobStore blobs;
     private final ApplicationEventPublisher events;
+    private final BundleLander bundles;
     private final JsonMapper json = new JsonMapper();
 
-    RawStoreService(RawRepository repo, BlobStore blobs, ApplicationEventPublisher events) {
+    RawStoreService(RawRepository repo, BlobStore blobs, ApplicationEventPublisher events, BundleLander bundles) {
         this.repo = repo;
         this.blobs = blobs;
         this.events = events;
+        this.bundles = bundles;
     }
 
     // ---------------------------------------------------------------- land
@@ -202,6 +209,26 @@ class RawStoreService implements RawStore {
         return new QuarantineResult(id, sha);
     }
 
+    // ---------------------------------------------------------------- 存档包（D03 §6）
+
+    /** 不加 {@code @Transactional}：由 {@link BundleLander} 分批提交（每批一个事务）。 */
+    @Override
+    public BundleLandingResult landBundle(BundleLandingRequest request, ContentInspector inspector) {
+        return bundles.land(request, inspector);
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public boolean hasCompleteBundle(String resourceId, String period, String bundleTimestamp) {
+        return repo.hasCompleteBundle(resourceId, period, bundleTimestamp);
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public void forEachNewMember(UUID bundleId, Consumer<RawContent> consumer) {
+        bundles.forEachNewMember(bundleId, consumer);
+    }
+
     // ---------------------------------------------------------------- 读取
 
     @Override
@@ -209,8 +236,8 @@ class RawStoreService implements RawStore {
     public RawContent open(UUID fileId) {
         RawRepository.OpenTarget o = repo.openTarget(fileId)
                 .orElseThrow(() -> new NoSuchElementException("raw.file 不存在: " + fileId));
-        if (!"blob".equals(o.locationKind())) {
-            throw new UnsupportedOperationException("存档包成员的读取在 3c 实现: " + fileId);
+        if ("bundle_member".equals(o.locationKind())) {
+            return bundles.openMember(o);
         }
         if (!blobs.exists(o.storageKey())) {
             throw new RawIntegrityException("对象缺失: " + o.storageKey());

@@ -225,6 +225,35 @@ class TaskRepository {
                 .update();
     }
 
+    /** 存档补出了新版本：只更新"最后新内容时间"，不动 ETag 和 live 时间（P01 §2.8.3）。 */
+    void watermarkArchiveNewContent(VersionKey k, Instant at) {
+        jdbc.sql("""
+                        insert into ops.ingest_watermark as w (resource_id, variant, partition_key, last_new_content_at)
+                        values (:r, :v, :p, :at)
+                        on conflict (resource_id, variant, partition_key) do update set
+                            last_new_content_at = greatest(w.last_new_content_at, excluded.last_new_content_at),
+                            updated_at = now()""")
+                .param("r", k.resourceId()).param("v", k.variant()).param("p", k.partitionKey()).param("at", odt(at))
+                .update();
+    }
+
+    // ---------------------------------------------------------------- 作业锁（ops.shedlock）
+
+    /**
+     * ShedLock 语义的锁：名字不存在或已过期时获得，锁到 {@code until}。多实例下同一作业只有一个实例执行。
+     * 每晚补齐用"作业名 + 日期"作锁名、锁两天，所以一天只跑一次，重启后也不会重跑。
+     */
+    boolean tryLock(String name, Instant now, Instant until, String by) {
+        return jdbc.sql("""
+                        insert into ops.shedlock as l (name, lock_until, locked_at, locked_by)
+                        values (:n, :until, :now, :by)
+                        on conflict (name) do update set
+                            lock_until = excluded.lock_until, locked_at = excluded.locked_at, locked_by = excluded.locked_by
+                        where l.lock_until <= excluded.locked_at""")
+                .param("n", name).param("until", odt(until)).param("now", odt(now)).param("by", by)
+                .update() == 1;
+    }
+
     // ---------------------------------------------------------------- 源站健康（P01 §2.8.5）
 
     void healthReset(String sourceId, Instant now) {

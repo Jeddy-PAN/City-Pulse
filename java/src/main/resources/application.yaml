@@ -33,6 +33,12 @@ citypulse:
     read-timeout: 60s
     failure-threshold: 10
     probe-interval: 15m
+    # 历史存档（D02 §9）：每晚 HKT 02:00 之后补前一天；-1 关闭
+    archive-base-url: https://app.data.gov.hk/v1/historical-archive
+    archive-read-timeout: 300s
+    nightly-hour: 2
+    # /admin/ingest 运维接口没有鉴权，只在 local profile 打开
+    admin-api: false
   rawstore:
     backend: local-fs
     local-fs:

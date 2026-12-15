@@ -7,6 +7,8 @@ import java.net.http.HttpClient;
 import java.net.http.HttpHeaders;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.Map;
 import org.springframework.stereotype.Component;
 
@@ -41,6 +43,17 @@ class HttpFetcher {
         headers.forEach(b::header);
         HttpResponse<byte[]> r = client.send(b.build(), HttpResponse.BodyHandlers.ofByteArray());
         return new Response(r.statusCode(), r.headers(), r.body() == null ? new byte[0] : r.body(), r.uri());
+    }
+
+    /** 下载到本地文件（存档包，不读进内存）；返回最终状态码。非 200 时文件内容是错误正文。 */
+    int download(URI uri, String userAgent, Path target) throws IOException, InterruptedException {
+        HttpRequest req = HttpRequest.newBuilder(uri)
+                .timeout(props.archiveReadTimeout())
+                .header("User-Agent", userAgent)
+                .GET()
+                .build();
+        return client.send(req, HttpResponse.BodyHandlers.ofFile(target,
+                StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE)).statusCode();
     }
 
     int head(URI uri, String userAgent) throws IOException, InterruptedException {
