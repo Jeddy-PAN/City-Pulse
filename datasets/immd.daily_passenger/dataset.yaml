@@ -1,0 +1,35 @@
+# 口岸每日出入境人次（档案：docs/datasets/immd.daily_passenger.md）
+dataset:
+  id: immd.daily_passenger
+  ckan_id: hk-immd-set5-statistics-daily-passenger-traffic
+  provider: hk-immd
+  title_en: Statistics on Daily Passenger Traffic
+  title_tc: 每日出入境旅客流量統計數字
+  data_dictionary_url: https://www.immd.gov.hk/opendata/eng/transport/immigration_clearance/data_specification_for_statistics_on_daily_passenger_traffic.pdf
+  status: active
+
+resources:
+  - id: immd.daily_passenger.main
+    source: immd
+    url: https://www.immd.gov.hk/opendata/eng/transport/immigration_clearance/statistics_on_daily_passenger_traffic.csv
+    variants:
+      en: { primary: true }
+      tc:
+        url: https://www.immd.gov.hk/opendata/hkt/transport/immigration_clearance/statistics_on_daily_passenger_traffic.csv
+        labels_only: true
+        schedule: { cron: "0 0 10 * * MON", tz: Asia/Hong_Kong }
+    format: csv
+    encoding: utf-8
+    classification:
+      shape: statistic
+      publication: cumulative
+      revisions: none
+      access: static_file
+      backfill: self_contained
+    schedule:
+      cron: "0 30 9-12 * * *"
+      tz: Asia/Hong_Kong
+      stop_after_new_content: daily
+    freshness: { expected_interval: 1d }
+    validators: [ { expect_content: csv, min_records: 1 } ]
+    mapping: mappings/main.yaml

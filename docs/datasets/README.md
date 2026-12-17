@@ -9,7 +9,7 @@
 | dataset_id | 数据集 | 发布机构 | 候选编号 | 状态 | 档案 |
 |---|---|---|---|---|---|
 | `hko.regional_weather` | 各区天气（5 个要素） | 天文台 | 13 | 首批 · **active（v1.0 全链路落地）** | [hko.regional_weather.md](hko.regional_weather.md) |
-| `immd.daily_passenger` | 口岸每日出入境人次 | 入境处 | 12 | 首批 · 设计中（下一候选） | [immd.daily_passenger.md](immd.daily_passenger.md) |
+| `immd.daily_passenger` | 口岸每日出入境人次 | 入境处 | 12 | 首批 · **active（v1.0 设计定稿，P07-a 实施中）** | [immd.daily_passenger.md](immd.daily_passenger.md) |
 | `aahk.flight` | 航班信息 | 机管局 | 11 | 首批 · 设计中 | [aahk.flight.md](aahk.flight.md) |
 | `censtatd.visitor` | 访港旅客 / 港人出境 | 统计处 | 38 | 首批 · 设计中 | [censtatd.visitor.md](censtatd.visitor.md) |
 

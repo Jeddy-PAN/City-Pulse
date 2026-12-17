@@ -29,6 +29,8 @@ import tools.jackson.databind.json.JsonMapper;
 @Repository
 class CoreRepository {
 
+    private static final int OBSERVATION_BATCH_SIZE = 5_000;
+
     private static final TypeReference<Map<String, String>> MAP_TYPE = new TypeReference<>() {
     };
 
@@ -110,25 +112,51 @@ class CoreRepository {
         if (points.isEmpty()) {
             return 0;
         }
-        jdbcTemplate.batchUpdate(UPSERT_OBSERVATION_SQL, new BatchPreparedStatementSetter() {
-            @Override
-            public void setValues(PreparedStatement ps, int i) throws SQLException {
-                ObservationPoint p = points.get(i);
-                ps.setString(1, p.metricId());
-                ps.setString(2, p.entityId());
-                ps.setObject(3, odt(p.ts()));
-                ps.setString(4, p.grain().name());
-                ps.setDouble(5, p.value());
-                ps.setString(6, json.writeValueAsString(p.attrs()));
-                ps.setObject(7, p.sourceFileId());
-            }
+        // 按主键确定性排序并去重，既避免并发锁序死锁，也防止同批内主键重复
+        Map<ObsKey, ObservationPoint> ordered = new TreeMap<>();
+        for (ObservationPoint p : points) {
+            ordered.put(new ObsKey(p.metricId(), p.entityId(), p.ts(), p.grain()), p);
+        }
+        List<ObservationPoint> unique = List.copyOf(ordered.values());
+        int total = unique.size();
+        for (int start = 0; start < total; start += OBSERVATION_BATCH_SIZE) {
+            int end = Math.min(total, start + OBSERVATION_BATCH_SIZE);
+            List<ObservationPoint> slice = unique.subList(start, end);
+            jdbcTemplate.batchUpdate(UPSERT_OBSERVATION_SQL, new BatchPreparedStatementSetter() {
+                @Override
+                public void setValues(PreparedStatement ps, int i) throws SQLException {
+                    ObservationPoint p = slice.get(i);
+                    ps.setString(1, p.metricId());
+                    ps.setString(2, p.entityId());
+                    ps.setObject(3, odt(p.ts()));
+                    ps.setString(4, p.grain().name());
+                    ps.setDouble(5, p.value());
+                    ps.setString(6, json.writeValueAsString(p.attrs()));
+                    ps.setObject(7, p.sourceFileId());
+                }
 
-            @Override
-            public int getBatchSize() {
-                return points.size();
-            }
-        });
-        return points.size();
+                @Override
+                public int getBatchSize() {
+                    return slice.size();
+                }
+            });
+        }
+        return total;
+    }
+
+    private record ObsKey(String metricId, String entityId, Instant ts, Grain grain)
+            implements Comparable<ObsKey> {
+
+        @Override
+        public int compareTo(ObsKey o) {
+            int c = metricId.compareTo(o.metricId);
+            if (c != 0) return c;
+            c = entityId.compareTo(o.entityId);
+            if (c != 0) return c;
+            c = ts.compareTo(o.ts);
+            if (c != 0) return c;
+            return grain.compareTo(o.grain);
+        }
     }
 
     List<MetricInfo> listMetrics() {

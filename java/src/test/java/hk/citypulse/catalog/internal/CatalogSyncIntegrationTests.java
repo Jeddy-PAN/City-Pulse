@@ -33,8 +33,8 @@ class CatalogSyncIntegrationTests {
     @Test
     void startupSyncsRepositoryConfig() {
         assertThat(count("select count(*) from catalog.source where not retired")).isEqualTo(6);
-        assertThat(count("select count(*) from catalog.dataset where status = 'active'")).isEqualTo(1);
-        assertThat(count("select count(*) from catalog.resource where not retired")).isEqualTo(5);
+        assertThat(count("select count(*) from catalog.dataset where status = 'active'")).isEqualTo(2);
+        assertThat(count("select count(*) from catalog.resource where not retired")).isEqualTo(6);
         assertThat(count("select count(*) from catalog.config_revision")).isPositive();
     }
 
@@ -43,7 +43,7 @@ class CatalogSyncIntegrationTests {
         SyncResult r = repository.sync(store.snapshot(), null);
 
         assertThat(r.changed()).isFalse();
-        assertThat(r.resources().unchanged()).isEqualTo(5);
+        assertThat(r.resources().unchanged()).isEqualTo(6);
     }
 
     @Test

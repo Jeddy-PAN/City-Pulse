@@ -28,8 +28,9 @@ class CatalogConfigReaderTests {
         CatalogSnapshot s = reader.read(REPO_DATASETS);
 
         assertThat(s.sources()).hasSize(6);
-        assertThat(s.datasets()).extracting(CatalogSnapshot.DatasetEntry::id).containsExactly("hko.regional_weather");
-        assertThat(s.resources()).hasSize(5);
+        assertThat(s.datasets()).extracting(CatalogSnapshot.DatasetEntry::id)
+                .containsExactlyInAnyOrder("hko.regional_weather", "immd.daily_passenger");
+        assertThat(s.resources()).hasSize(6);
 
         ResourceConfig temperature = resource(s, "hko.regional_weather.temperature");
         assertThat(temperature.sourceId()).isEqualTo("hko");
@@ -42,6 +43,13 @@ class CatalogConfigReaderTests {
         assertThat(visibility.classification().access()).isEqualTo(Classification.Access.STATIC_FILE);
         assertThat(visibility.classification().backfill()).isEqualTo(Classification.Backfill.NONE);
         assertThat(visibility.backfill()).isNull();
+
+        ResourceConfig immd = resource(s, "immd.daily_passenger.main");
+        assertThat(immd.sourceId()).isEqualTo("immd");
+        assertThat(immd.classification().publication()).isEqualTo(Classification.Publication.CUMULATIVE);
+        assertThat(immd.classification().backfill()).isEqualTo(Classification.Backfill.SELF_CONTAINED);
+        assertThat(immd.primaryVariant()).isEqualTo("en");
+        assertThat(immd.mappingFile()).isNotNull();
     }
 
     @Test

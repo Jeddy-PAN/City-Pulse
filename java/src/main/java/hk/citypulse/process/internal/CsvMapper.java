@@ -5,18 +5,23 @@ import hk.citypulse.core.api.MetricInfo;
 import hk.citypulse.core.api.ObservationPoint;
 import hk.citypulse.process.internal.CsvParser.CsvTable;
 import hk.citypulse.process.internal.MappingSpec.MetricSpec;
+import hk.citypulse.process.internal.MappingSpec.SplitSpec;
+import hk.citypulse.process.internal.MappingSpec.TimeType;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.UUID;
 
 /** 纯映射函数：将 CSV 原始字节按 MappingSpec 转换为 Core 层的维度与观测点集合。 */
 final class CsvMapper {
+
+    private static final String SPLIT_PLACEHOLDER = "{split}";
 
     record MappingResult(
             List<MetricInfo> metrics,
@@ -43,10 +48,12 @@ final class CsvMapper {
 
         int timeIdx = requireColumn(headerIndex, spec.time().column(), headers);
         int entityIdx = requireColumn(headerIndex, spec.entity().column(), headers);
+        SplitSpec splitBy = spec.splitBy();
+        int splitIdx = splitBy == null ? -1 : requireColumn(headerIndex, splitBy.column(), headers);
         DateTimeFormatter timeFmt = DateTimeFormatter.ofPattern(spec.time().pattern());
 
         List<MetricBinding> bindings = new ArrayList<>(spec.metrics().size());
-        List<MetricInfo> metrics = new ArrayList<>(spec.metrics().size());
+        Map<String, MetricInfo> metricsById = new TreeMap<>();
         for (MetricSpec m : spec.metrics()) {
             int valIdx = requireColumn(headerIndex, m.column(), headers);
             Map<String, Integer> attrIndices = new LinkedHashMap<>();
@@ -54,27 +61,48 @@ final class CsvMapper {
                 attrIndices.put(attr.getKey(), requireColumn(headerIndex, attr.getValue(), headers));
             }
             bindings.add(new MetricBinding(m, valIdx, attrIndices));
-            metrics.add(new MetricInfo(m.metricId(), datasetId, resourceId, m.unit(),
-                    spec.time().grain(), m.description()));
+            if (splitBy == null) {
+                metricsById.put(m.metricId(), new MetricInfo(
+                        m.metricId(), datasetId, resourceId, m.unit(),
+                        spec.time().grain(), m.description()));
+            } else {
+                for (String suffix : splitBy.values().values()) {
+                    String resolvedId = m.metricId().replace(SPLIT_PLACEHOLDER, suffix);
+                    metricsById.putIfAbsent(resolvedId, new MetricInfo(
+                            resolvedId, datasetId, resourceId, m.unit(),
+                            spec.time().grain(), m.description()));
+                }
+            }
         }
-        metrics.sort(Comparator.comparing(MetricInfo::metricId));
 
         Map<String, EntityInfo> entities = new LinkedHashMap<>();
-        List<ObservationPoint> points = new ArrayList<>();
+        List<ObservationPoint> points = new ArrayList<>(
+                table.rows().size() * bindings.size());
 
         for (List<String> row : table.rows()) {
             String rawTime = table.cell(row, timeIdx).trim();
             if (rawTime.isEmpty()) {
                 throw new IllegalArgumentException("时间列 '" + spec.time().column() + "' 为空");
             }
-            Instant ts = LocalDateTime.parse(rawTime, timeFmt).atZone(spec.time().zone()).toInstant();
+            Instant ts = parseInstant(rawTime, timeFmt, spec);
 
-            String stationName = table.cell(row, entityIdx).trim();
-            if (stationName.isEmpty()) {
+            String rawEntity = table.cell(row, entityIdx).trim();
+            if (rawEntity.isEmpty()) {
                 throw new IllegalArgumentException("实体列 '" + spec.entity().column() + "' 为空");
             }
-            EntityInfo entity = EntityInfo.simple(spec.entity().type(), stationName);
+            String canonicalName = spec.entity().aliases().getOrDefault(rawEntity, rawEntity);
+            EntityInfo entity = EntityInfo.simple(spec.entity().type(), canonicalName);
             entities.putIfAbsent(entity.entityId(), entity);
+
+            String splitSuffix = null;
+            if (splitBy != null) {
+                String rawSplit = table.cell(row, splitIdx).trim();
+                splitSuffix = splitBy.values().get(rawSplit);
+                if (splitSuffix == null) {
+                    throw new IllegalArgumentException(
+                            "split_by 列 '" + splitBy.column() + "' 遇到未映射取值: '" + rawSplit + "'");
+                }
+            }
 
             for (MetricBinding b : bindings) {
                 String rawVal = table.cell(row, b.valueColIndex());
@@ -89,8 +117,11 @@ final class CsvMapper {
                         attrs.put(attr.getKey(), attrVal);
                     }
                 }
+                String resolvedMetricId = splitSuffix == null
+                        ? b.spec().metricId()
+                        : b.spec().metricId().replace(SPLIT_PLACEHOLDER, splitSuffix);
                 points.add(new ObservationPoint(
-                        b.spec().metricId(),
+                        resolvedMetricId,
                         entity.entityId(),
                         ts,
                         spec.time().grain(),
@@ -101,10 +132,17 @@ final class CsvMapper {
         }
 
         return new MappingResult(
-                List.copyOf(metrics),
+                List.copyOf(metricsById.values()),
                 List.copyOf(entities.values()),
                 List.copyOf(points),
                 table.rows().size());
+    }
+
+    private static Instant parseInstant(String rawTime, DateTimeFormatter fmt, MappingSpec spec) {
+        if (spec.time().type() == TimeType.DATE) {
+            return LocalDate.parse(rawTime, fmt).atStartOfDay(spec.time().zone()).toInstant();
+        }
+        return LocalDateTime.parse(rawTime, fmt).atZone(spec.time().zone()).toInstant();
     }
 
     private static Double parseValue(String raw, MetricSpec metric, MappingSpec spec) {
@@ -123,6 +161,9 @@ final class CsvMapper {
             if (spec.isMissing(val)) {
                 return null;
             }
+        }
+        if (val.indexOf(',') >= 0) {
+            val = val.replace(",", "");
         }
         double num;
         try {

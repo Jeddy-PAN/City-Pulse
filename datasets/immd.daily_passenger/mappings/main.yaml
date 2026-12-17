@@ -1,0 +1,36 @@
+format: csv
+time:
+  type: date
+  column: "Date"
+  pattern: "dd-MM-yyyy"
+  timezone: "Asia/Hong_Kong"
+  grain: DAY
+entity:
+  type: control_point
+  column: "Control Point"
+  aliases:
+    "Macau Ferry Terminal": "Macao Ferry Terminal"
+    "Lok Ma Chau": "Huanggang"
+split_by:
+  column: "Arrival / Departure"
+  values:
+    "Arrival": arrival
+    "Departure": departure
+missing_values: ["N/A", "-", ""]
+metrics:
+  - metric_id: "border.passengers.{split}.total"
+    column: "Total"
+    unit: "persons"
+    description: "Daily passenger traffic total"
+  - metric_id: "border.passengers.{split}.hk_residents"
+    column: "Hong Kong Residents"
+    unit: "persons"
+    description: "Daily Hong Kong residents traffic"
+  - metric_id: "border.passengers.{split}.mainland_visitors"
+    column: "Mainland Visitors"
+    unit: "persons"
+    description: "Daily Mainland visitors traffic"
+  - metric_id: "border.passengers.{split}.other_visitors"
+    column: "Other Visitors"
+    unit: "persons"
+    description: "Daily other visitors traffic"

@@ -135,6 +135,11 @@ final class CsvParser {
     }
 
     private static boolean isBlankRow(List<String> row) {
-        return row.size() == 1 && row.getFirst().trim().isEmpty();
+        for (String cell : row) {
+            if (!cell.trim().isEmpty()) {
+                return false;
+            }
+        }
+        return true;
     }
 }
