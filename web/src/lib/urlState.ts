@@ -1,6 +1,6 @@
 import type { WindowRange } from '../api/types';
 
-export type ViewMode = 'overview' | 'map' | 'station';
+export type ViewMode = 'overview' | 'map' | 'station' | 'insights';
 
 export interface UrlState {
   view: ViewMode;
@@ -10,7 +10,7 @@ export interface UrlState {
   station: string | null;
 }
 
-const VALID_VIEWS = new Set<ViewMode>(['overview', 'map', 'station']);
+const VALID_VIEWS = new Set<ViewMode>(['overview', 'map', 'station', 'insights']);
 const VALID_WINDOWS = new Set<WindowRange>(['24h', '3d', '7d']);
 
 export function parseUrlState(search: string): UrlState {
@@ -60,8 +60,10 @@ export function syncUrlState(state: UrlState): void {
     if (state.metric) {
       params.set('metric', state.metric);
     }
-  } else if (state.station) {
-    params.set('station', state.station);
+  } else if (state.view === 'station') {
+    if (state.station) {
+      params.set('station', state.station);
+    }
   }
 
   const nextSearch = `?${params.toString()}`;

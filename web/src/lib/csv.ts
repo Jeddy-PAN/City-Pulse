@@ -1,4 +1,4 @@
-import type { ObservationItem } from '../api/types';
+import type { ObservationItem, UhiItem } from '../api/types';
 import { formatHktFull } from './format';
 
 export interface CsvExportRow {
@@ -58,6 +58,38 @@ export function buildObservationsCsv(rows: CsvExportRow[]): string {
       r.unit,
       r.attrs?.wind_direction ?? '',
       r.sourceFileId,
+    ].map(escapeCsvCell);
+    lines.push(cells.join(','));
+  }
+  return `\uFEFF${lines.join('\r\n')}\r\n`;
+}
+
+const UHI_CSV_HEADER = [
+  'ts_hkt',
+  'ts_utc',
+  'urban_mean',
+  'rural_mean',
+  'uhi_delta',
+  'hottest_entity_id',
+  'hottest_val',
+  'coolest_entity_id',
+  'coolest_val',
+];
+
+export function buildUhiCsv(items: UhiItem[]): string {
+  const lines = [UHI_CSV_HEADER.join(',')];
+  for (const item of items) {
+    const tsHkt = formatHktFull(item.ts).replace(/ HKT$/, '');
+    const cells = [
+      tsHkt,
+      item.ts,
+      String(item.urbanMean),
+      String(item.ruralMean),
+      String(item.uhiDelta),
+      item.hottestEntityId,
+      String(item.hottestVal),
+      item.coolestEntityId,
+      String(item.coolestVal),
     ].map(escapeCsvCell);
     lines.push(cells.join(','));
   }

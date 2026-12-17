@@ -1,9 +1,13 @@
 import type {
+  AnomaliesResponse,
+  DailySummaryResponse,
   EntitiesResponse,
   Grain,
   LatestResponse,
   MetricsResponse,
   ObservationsResponse,
+  RunsResponse,
+  UhiResponse,
 } from './types';
 
 async function getJson<T>(url: string, signal?: AbortSignal): Promise<T> {
@@ -77,4 +81,105 @@ export function fetchObservations(
     params.set('grain', query.grain);
   }
   return getJson<ObservationsResponse>(`/api/v1/observations?${params.toString()}`, signal);
+}
+
+export interface UhiQueryParams {
+  from?: string;
+  to?: string;
+  grain?: Grain;
+  limit?: number;
+}
+
+export function fetchAnalyticsUhi(
+  query: UhiQueryParams = {},
+  signal?: AbortSignal,
+): Promise<UhiResponse> {
+  const params = new URLSearchParams();
+  if (query.from && query.to) {
+    params.set('from', query.from);
+    params.set('to', query.to);
+  }
+  if (query.grain) {
+    params.set('grain', query.grain);
+  }
+  if (query.limit) {
+    params.set('limit', String(query.limit));
+  }
+  const qs = params.toString();
+  return getJson<UhiResponse>(
+    qs ? `/api/v1/analytics/uhi?${qs}` : '/api/v1/analytics/uhi',
+    signal,
+  );
+}
+
+export interface AnomaliesQueryParams {
+  from?: string;
+  to?: string;
+  metric?: string;
+  detector?: string;
+  severity?: string;
+  excludeMountain?: boolean;
+  limit?: number;
+}
+
+export function fetchAnalyticsAnomalies(
+  query: AnomaliesQueryParams = {},
+  signal?: AbortSignal,
+): Promise<AnomaliesResponse> {
+  const params = new URLSearchParams();
+  if (query.from && query.to) {
+    params.set('from', query.from);
+    params.set('to', query.to);
+  }
+  if (query.metric) {
+    params.set('metric', query.metric);
+  }
+  if (query.detector) {
+    params.set('detector', query.detector);
+  }
+  if (query.severity) {
+    params.set('severity', query.severity);
+  }
+  if (query.excludeMountain !== undefined) {
+    params.set('excludeMountain', String(query.excludeMountain));
+  }
+  if (query.limit) {
+    params.set('limit', String(query.limit));
+  }
+  const qs = params.toString();
+  return getJson<AnomaliesResponse>(
+    qs ? `/api/v1/analytics/anomalies?${qs}` : '/api/v1/analytics/anomalies',
+    signal,
+  );
+}
+
+export interface DailySummaryQueryParams {
+  metric: string;
+  day?: string;
+  limit?: number;
+}
+
+export function fetchAnalyticsDailySummary(
+  query: DailySummaryQueryParams,
+  signal?: AbortSignal,
+): Promise<DailySummaryResponse> {
+  const params = new URLSearchParams({ metric: query.metric });
+  if (query.day) {
+    params.set('day', query.day);
+  }
+  if (query.limit) {
+    params.set('limit', String(query.limit));
+  }
+  return getJson<DailySummaryResponse>(
+    `/api/v1/analytics/daily-summary?${params.toString()}`,
+    signal,
+  );
+}
+
+export function fetchAnalyticsRuns(
+  limit = 10,
+  signal?: AbortSignal,
+): Promise<RunsResponse> {
+  const params = new URLSearchParams({ limit: String(limit) });
+  return getJson<RunsResponse>(`/api/v1/analytics/runs?${params.toString()}`, signal);
 }

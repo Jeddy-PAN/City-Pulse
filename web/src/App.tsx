@@ -1,17 +1,22 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  fetchAnalyticsRuns,
+  fetchAnalyticsUhi,
   fetchEntities,
   fetchLatest,
   fetchMetrics,
   fetchObservations,
 } from './api/client';
 import type {
+  AnalysisRunItem,
   EntityInfo,
   LatestResponse,
   MetricInfo,
   ObservationItem,
+  UhiItem,
   WindowRange,
 } from './api/types';
+import { InsightsView } from './components/InsightsView';
 import { KpiGrid } from './components/KpiGrid';
 import { StationMapView } from './components/StationMapView';
 import { StationPulseView } from './components/StationPulseView';
@@ -19,6 +24,7 @@ import { StationRanking } from './components/StationRanking';
 import { WeatherChart } from './components/WeatherChart';
 import {
   buildObservationsCsv,
+  buildUhiCsv,
   downloadCsv,
   toCsvRows,
   type CsvExportRow,
@@ -79,6 +85,14 @@ export function App() {
   const [stationSeries, setStationSeries] = useState<Record<string, ObservationItem[]>>({});
   const [stationLoading, setStationLoading] = useState(false);
   const [stationError, setStationError] = useState<string | null>(null);
+
+  const [uhiItems, setUhiItems] = useState<UhiItem[]>([]);
+  const [uhiFrom, setUhiFrom] = useState<string | null>(null);
+  const [uhiTo, setUhiTo] = useState<string | null>(null);
+  const [uhiLoading, setUhiLoading] = useState(false);
+  const [uhiError, setUhiError] = useState<string | null>(null);
+  const [runs, setRuns] = useState<AnalysisRunItem[]>([]);
+  const [runsLoading, setRunsLoading] = useState(false);
 
   // Load metric catalog
   useEffect(() => {
@@ -287,6 +301,53 @@ export function App() {
     return () => ac.abort();
   }, [view, selectedStationId, windowBounds, metrics, metricMap, refreshTick]);
 
+  // Insights mode: load UHI series and recent Python analytics runs
+  useEffect(() => {
+    if (view !== 'insights') return;
+    const ac = new AbortController();
+
+    setRunsLoading(true);
+    fetchAnalyticsRuns(10, ac.signal)
+      .then((res) => {
+        setRuns(res.items);
+        setRunsLoading(false);
+      })
+      .catch(() => {
+        if (ac.signal.aborted) return;
+        setRunsLoading(false);
+      });
+
+    return () => ac.abort();
+  }, [view, refreshTick]);
+
+  useEffect(() => {
+    if (view !== 'insights') return;
+    if (range !== '7d' && latestLoading) return;
+    const ac = new AbortController();
+    setUhiLoading(true);
+    setUhiError(null);
+
+    const queryWindow =
+      range !== '7d' && windowBounds
+        ? { from: windowBounds.from, to: windowBounds.to }
+        : {};
+
+    fetchAnalyticsUhi(queryWindow, ac.signal)
+      .then((res) => {
+        setUhiItems(res.items);
+        setUhiFrom(res.from);
+        setUhiTo(res.to);
+        setUhiLoading(false);
+      })
+      .catch((err: unknown) => {
+        if (ac.signal.aborted) return;
+        setUhiLoading(false);
+        setUhiError(err instanceof Error ? err.message : '城市热岛数据加载失败');
+      });
+
+    return () => ac.abort();
+  }, [view, range, windowBounds, latestLoading, refreshTick]);
+
   // Sync URL query parameters once active selections are initialized
   useEffect(() => {
     if (view === 'overview') {
@@ -303,6 +364,14 @@ export function App() {
       syncUrlState({
         view,
         metric: selectedMetricId,
+        window: range,
+        stations: selectedEntities.map(stationName),
+        station: selectedStationId || null,
+      });
+    } else if (view === 'insights') {
+      syncUrlState({
+        view,
+        metric: selectedMetricId || null,
         window: range,
         stations: selectedEntities.map(stationName),
         station: selectedStationId || null,
@@ -370,6 +439,7 @@ export function App() {
   }, []);
 
   const exportRows = useMemo<CsvExportRow[]>(() => {
+    if (view === 'insights') return [];
     if (view === 'overview') {
       return toCsvRows(selectedMetricId, meta.unitLabel, observations);
     }
@@ -388,14 +458,30 @@ export function App() {
     return rows;
   }, [view, selectedMetricId, meta.unitLabel, observations, latest?.items, metrics, stationSeries, metricMap]);
 
+  const exportCount = view === 'insights' ? uhiItems.length : exportRows.length;
+
   const handleExportCsv = useCallback(() => {
+    if (view === 'insights') {
+      if (uhiItems.length === 0) return;
+      const csv = buildUhiCsv(uhiItems);
+      downloadCsv(`city-pulse_insights_${range}.csv`, csv);
+      return;
+    }
     if (exportRows.length === 0) return;
     const csv = buildObservationsCsv(exportRows);
     const filename = `city-pulse_${view}_${range}.csv`;
     downloadCsv(filename, csv);
-  }, [exportRows, view, range]);
+  }, [exportRows, uhiItems, view, range]);
 
-  const isBusy = latestLoading || (view === 'overview' ? obsLoading : stationLoading);
+  const isBusy =
+    latestLoading ||
+    (view === 'overview'
+      ? obsLoading
+      : view === 'station'
+        ? stationLoading
+        : view === 'insights'
+          ? uhiLoading
+          : false);
 
   return (
     <div className="min-h-screen bg-[#FBFBFA] text-[#1D2022]">
@@ -458,6 +544,19 @@ export function App() {
                 >
                   单站脉搏
                 </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={view === 'insights'}
+                  onClick={() => setView('insights')}
+                  className={`rounded px-2.5 py-1 text-xs font-medium transition-colors ${
+                    view === 'insights'
+                      ? 'bg-[#1D2022] text-white'
+                      : 'text-[#575652] hover:bg-[#F5F4F0]'
+                  }`}
+                >
+                  城市洞察
+                </button>
               </div>
             </div>
 
@@ -473,9 +572,9 @@ export function App() {
               <button
                 type="button"
                 onClick={handleExportCsv}
-                disabled={exportRows.length === 0 || isBusy}
+                disabled={exportCount === 0 || isBusy}
                 className="inline-flex items-center gap-1.5 rounded-md border border-[#E2E0DA] bg-white px-3 py-1.5 font-medium text-[#1D2022] transition-colors hover:bg-[#F3F2EE] disabled:cursor-not-allowed disabled:opacity-50"
-                title={exportRows.length > 0 ? `导出 ${exportRows.length} 条观测记录` : '当前视图暂无可导出数据'}
+                title={exportCount > 0 ? `导出 ${exportCount} 条记录` : '当前视图暂无可导出数据'}
               >
                 <svg
                   viewBox="0 0 16 16"
@@ -511,7 +610,7 @@ export function App() {
 
           {/* Sub-Controls: Metric Tabs (overview & map) + Shared Time Window */}
           <div className="mt-3.5 flex flex-wrap items-center justify-between gap-3">
-            {view !== 'station' ? (
+            {view === 'overview' || view === 'map' ? (
               <div className="flex flex-wrap items-center gap-1.5" role="tablist" aria-label="气象指标">
                 {metrics.map((m) => {
                   const mMeta = getMetricMeta(m);
@@ -541,9 +640,13 @@ export function App() {
                   );
                 })}
               </div>
-            ) : (
+            ) : view === 'station' ? (
               <p className="text-xs text-[#6E6D69]">
                 单站多维演变：同步查看温湿度、风力与气压能见度（时间轴与缩放已联动）
+              </p>
+            ) : (
+              <p className="text-xs text-[#6E6D69]">
+                城市衍生洞察：香港城市热岛指数（UHI）、时空异常检测与 HKT 日度站点统计
               </p>
             )}
 
@@ -647,7 +750,7 @@ export function App() {
             onOpenStationPulse={handleOpenStationPulse}
             onAddToOverview={handleAddToOverview}
           />
-        ) : (
+        ) : view === 'station' ? (
           <StationPulseView
             entities={entities}
             entitiesLoading={entitiesLoading}
@@ -661,6 +764,23 @@ export function App() {
             loading={stationLoading}
             error={stationError}
             onRetry={handleRefresh}
+          />
+        ) : (
+          <InsightsView
+            range={range}
+            windowBounds={windowBounds}
+            windowReady={!latestLoading}
+            metrics={metrics}
+            uhiItems={uhiItems}
+            uhiFrom={uhiFrom}
+            uhiTo={uhiTo}
+            uhiLoading={uhiLoading}
+            uhiError={uhiError}
+            runs={runs}
+            runsLoading={runsLoading}
+            refreshTick={refreshTick}
+            onRetry={handleRefresh}
+            onOpenStationPulse={handleOpenStationPulse}
           />
         )}
       </main>

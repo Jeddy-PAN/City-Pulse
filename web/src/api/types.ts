@@ -54,3 +54,92 @@ export interface ObservationsResponse {
 }
 
 export type WindowRange = '24h' | '3d' | '7d';
+
+export interface UhiItem {
+  ts: string;
+  grain: Grain;
+  urbanMean: number;
+  ruralMean: number;
+  uhiDelta: number;
+  hottestEntityId: string;
+  hottestVal: number;
+  coolestEntityId: string;
+  coolestVal: number;
+  urbanCount: number;
+  ruralCount: number;
+  runId: string;
+  algoVersion: string;
+}
+
+export interface UhiResponse {
+  grain: Grain;
+  from: string;
+  to: string;
+  count: number;
+  items: UhiItem[];
+}
+
+export type AnomalyDetector = 'spatial_mad' | 'temporal_jump';
+export type AnomalySeverity = 'info' | 'warning' | 'critical';
+
+export interface AnomalyItem {
+  eventId: string;
+  metricId: string;
+  entityId: string;
+  ts: string;
+  detector: AnomalyDetector | string;
+  observedVal: number;
+  baselineVal: number;
+  zScore: number;
+  severity: AnomalySeverity | string;
+  details: Record<string, unknown>;
+  runId: string;
+  algoVersion: string;
+}
+
+export interface AnomaliesResponse {
+  from: string;
+  to: string;
+  count: number;
+  items: AnomalyItem[];
+}
+
+export interface DailySummaryItem {
+  dayHkt: string;
+  metricId: string;
+  entityId: string;
+  sampleCount: number;
+  meanVal: number;
+  minVal: number;
+  maxVal: number;
+  p50Val: number;
+  stddevVal: number | null;
+  runId: string;
+  algoVersion: string;
+}
+
+export interface DailySummaryResponse {
+  metricId: string;
+  dayHkt: string | null;
+  availableDays: string[];
+  count: number;
+  items: DailySummaryItem[];
+}
+
+export interface AnalysisRunItem {
+  runId: string;
+  jobName: string;
+  algoVersion: string;
+  windowFrom: string;
+  windowTo: string;
+  status: string;
+  summary: Record<string, unknown>;
+  startedAt: string;
+  finishedAt: string | null;
+  errorMessage: string | null;
+}
+
+export interface RunsResponse {
+  count: number;
+  items: AnalysisRunItem[];
+}

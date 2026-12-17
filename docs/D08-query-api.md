@@ -3,9 +3,9 @@
 | 项目 | 内容 |
 |---|---|
 | 文档编号 | D08 |
-| 版本 | v0.2（已随 Step 5a 补充 `/api/v1/latest`） |
+| 版本 | v0.3（已随 P05-b 补充 `/api/v1/analytics/*`） |
 | 日期 | 2026-12-17 |
-| 状态 | V1 只读目录、单指标时序与最新快照接口已落地；多指标对齐查询与聚合待扩展 |
+| 状态 | V1 只读目录、单指标时序、最新快照与 `mart.*` 衍生分析接口均已落地；多指标对齐查询待扩展 |
 
 ---
 
@@ -13,7 +13,7 @@
 
 服务层（`hk.citypulse.query`）对外提供只读 HTTP JSON API，供前端可视化、数据探索与外部脚本消费。
 
-- **允许依赖**：`shared`、`core :: api`（通过 `CoreQuery` 只读访问，不直接碰数据库表或 `rawstore`/`process` 模块）。
+- **允许依赖**：`shared`、`core :: api`（通过 `CoreQuery` 只读访问 `core.*`；通过模块内 `MartQueryRepository` 只读访问 Python 分析层写入的 `mart.*`，不直接碰 `core`/`rawstore`/`process` 模块内部表或类）。
 - **版本前缀**：统一挂载在 `/api/v1`。
 - **无状态只读**：不包含任何写操作；运维类补数/补跑接口归属于各自模块的 `/admin/*`（且仅在 `local` profile 开启）。
 
@@ -102,9 +102,19 @@
 ```
 无匹配数据时 `latestTs` 为 `null`、`count` 为 `0`、`items` 为空数组。
 
+### 2.5 衍生分析只读查询：`/api/v1/analytics/*`
+由 `AnalyticsController` + `MartQueryRepository` 直接只读 `mart.*` 表，时间窗口统一采用半开区间 `[from, to)`，参数绑定统一转 UTC `OffsetDateTime`。
+
+| 接口 | 参数与默认值 | 说明 |
+|---|---|---|
+| `GET /api/v1/analytics/uhi` | `from`/`to`（同传或同省，默认 `[max(ts)+1s - 7d, max(ts)+1s)`）、`grain`（默认 `MIN_10`）、`limit`（默认 `2000`，最大 `10000`） | 按 `ts ASC` 返回香港城市热岛指数序列（含市区/郊区均温、`uhiDelta` 与极值站点） |
+| `GET /api/v1/analytics/anomalies` | `from`/`to`（同上默认 7 天）、`metric`、`detector`（`spatial_mad` \| `temporal_jump`）、`severity`（`info` \| `warning` \| `critical`）、`excludeMountain`（默认 `false`）、`limit`（默认 `200`，最大 `2000`） | 按 `ts DESC, abs(z_score) DESC` 返回异常事件；`excludeMountain=true` 过滤 `details->>'station_tag' = 'mountain'` |
+| `GET /api/v1/analytics/daily-summary` | `metric`（必填）、`day`（可选 `YYYY-MM-DD`，默认最新有数据 HKT 日）、`limit`（默认 `200`，最大 `1000`） | 返回该日各站均值/P50/极值/标准差/样本数及近 30 天内 `availableDays` |
+| `GET /api/v1/analytics/runs` | `limit`（默认 `10`，最大 `50`） | 按 `started_at DESC` 返回最近分析作业运行审计记录（含 `algoVersion`、`status`、`summary`） |
+
 ## 3. 错误处理规范
 
-参数缺失、类型转换失败（如非法 ISO-8601 时间）、`from >= to`、不支持的 `grain` 或 `limit <= 0`，统一返回 **HTTP 400** 与结构化 JSON：
+参数缺失、类型转换失败（如非法 ISO-8601 时间或日期）、`from`/`to` 只传其一、`from >= to`、不支持的 `grain`/`detector`/`severity` 或 `limit <= 0`，统一返回 **HTTP 400** 与结构化 JSON：
 
 ```json
 { "error": "from 必须早于 to" }
@@ -113,5 +123,5 @@
 ## 4. 后续演进（V2）
 
 1. **多指标对齐查询**：`GET /api/v1/aligned` 支持按时间桶（TimescaleDB `time_bucket`）对多个不同粒度的指标做重采样并对齐到同一时间轴。
-2. **衍生分析查询**：接入 `mart` 后开放基线、异常事件与相关性查询接口。
+2. **跨数据集关联分析查询**：随第 2 个及以上数据集接入，在 `/api/v1/analytics/*` 下扩展跨领域相关性与对比接口。
 3. **缓存与限流**：按 ADR-008，仅在出现明显热点读时引入只读缓存（Redis），不存唯一数据。
