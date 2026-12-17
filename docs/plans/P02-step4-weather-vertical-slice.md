@@ -6,7 +6,7 @@
 | 日期 | 2026-12-16 |
 | 依据 | D00 v0.12、D01 v0.9、D03 v0.6、DS `hko.regional_weather` v0.3 |
 | 范围 | 4a `core` 统一模型、4b `process` CSV 解码与映射、4c `query` 只读 API |
-| 状态 | 规划中（轻量计划，切片跑通后反写 D04 / D05 / D08） |
+| 状态 | ✅ 已完成（4a `1d2cd6b`、4b `ae027ad`、4c `8f250a4`，99 个测试全绿；通用规则已反写 D04 / D05 / D08） |
 
 > 本计划遵循“先跑通最小垂直切片，再沉淀通用设计文档”的原则：只以已落地的 `hko.regional_weather`（5 个资源）跑通 `rawstore → process → core → query` 全链路，不提前做 XLSX/JSON 解码器、航班明细宽表、Python 分析 worker 或复杂重采样。
 
@@ -16,9 +16,9 @@
 
 | 子步骤 | 目标 | 依赖 Docker（测试） | 状态 |
 |---|---|---|---|
-| 4a | `core` 模块：`V5__core.sql`（TimescaleDB 超表 + 维度表）、`CoreWriter` / `CoreQuery` 接口与实现 | 集成测试需要 | 待开始 |
-| 4b | `process` 模块：CSV 解码器、映射配置、`V6__process.sql`、监听 `RawFileLanded` / `RawBundleLanded`、`/admin/process` 刷历史接口 | 集成测试需要 | 待开始 |
-| 4c | `query` 模块：只读查询 API（指标、实体、时序查询）+ 真实天气数据端到端验收 | 集成测试需要 | 待开始 |
+| 4a | `core` 模块：`V5__core.sql`（TimescaleDB 超表 + 维度表）、`CoreWriter` / `CoreQuery` 接口与实现 | 集成测试需要 | ✅ 2026-12-16（`1d2cd6b`） |
+| 4b | `process` 模块：CSV 解码器、映射配置、`V6__process.sql`、监听 `RawFileLanded` / `RawBundleLanded`、`/admin/process` 刷历史接口 | 集成测试需要 | ✅ 2026-12-17（`ae027ad`，1,259 真实文件 0 失败，落库 41,131 条） |
+| 4c | `query` 模块：只读查询 API（指标、实体、时序查询）+ 真实天气数据端到端验收 | 集成测试需要 | ✅ 2026-12-17（`8f250a4`，99 测试全绿，`curl` 查通 6 指标 / 52 站 / 256 条天文台气温） |
 
 每个子步骤结束时：本地终端运行 `./mvnw verify` 全部通过（含 `ModularityTests` 模块边界校验）→ 提交 → 进入下一步。
 
