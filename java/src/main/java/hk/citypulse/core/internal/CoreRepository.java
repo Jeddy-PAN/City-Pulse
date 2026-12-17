@@ -199,6 +199,33 @@ class CoreRepository {
         return spec.query(this::mapObservation).list();
     }
 
+    List<ObservationRecord> latestObservations(String metricId, Grain grain) {
+        if (metricId == null || metricId.isBlank()) {
+            throw new IllegalArgumentException("metricId 不能为空");
+        }
+        if (grain == null) {
+            return jdbc.sql("""
+                            select distinct on (entity_id)
+                                   metric_id, entity_id, ts, grain, value, attrs, source_file_id
+                            from core.observation
+                            where metric_id = :metric
+                            order by entity_id asc, ts desc""")
+                    .param("metric", metricId)
+                    .query(this::mapObservation)
+                    .list();
+        }
+        return jdbc.sql("""
+                        select distinct on (entity_id)
+                               metric_id, entity_id, ts, grain, value, attrs, source_file_id
+                        from core.observation
+                        where metric_id = :metric and grain = :grain
+                        order by entity_id asc, ts desc""")
+                .param("metric", metricId)
+                .param("grain", grain.name())
+                .query(this::mapObservation)
+                .list();
+    }
+
     private EntityInfo mapEntity(ResultSet rs, int rowNum) throws SQLException {
         return new EntityInfo(
                 rs.getString("entity_id"),

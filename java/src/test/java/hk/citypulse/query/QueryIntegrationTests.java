@@ -88,5 +88,13 @@ class QueryIntegrationTests {
                 .andExpect(jsonPath("$.count").value(2))
                 .andExpect(jsonPath("$.items[0].value").value(20.5))
                 .andExpect(jsonPath("$.items[1].value").value(20.3));
+
+        mvc.perform(get("/api/v1/latest").param("metric", "weather.temperature"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.metricId").value("weather.temperature"))
+                .andExpect(jsonPath("$.latestTs").value("2026-12-15T15:50:00Z"))
+                .andExpect(jsonPath("$.count").value(2))
+                .andExpect(jsonPath("$.items[?(@.entityId=='weather_station:HK Observatory')].value", hasItem(20.3)))
+                .andExpect(jsonPath("$.items[?(@.entityId=='weather_station:Chek Lap Kok')].value", hasItem(21.7)));
     }
 }

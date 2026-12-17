@@ -83,10 +83,31 @@ class QueryController {
 
         List<ObservationRecord> records = coreQuery.queryObservations(new ObservationQuery(
                 metric.trim(), entityIds, effectiveFrom, effectiveTo, effectiveGrain, effectiveLimit));
-        List<ObservationItem> items = records.stream()
+        List<ObservationItem> items = toItems(records);
+        return new ObservationsResponse(metric.trim(), effectiveGrain, effectiveFrom, effectiveTo, items.size(), items);
+    }
+
+    @GetMapping("/latest")
+    LatestResponse latestObservations(
+            @RequestParam String metric,
+            @RequestParam(required = false) String grain) {
+        if (metric == null || metric.isBlank()) {
+            throw new IllegalArgumentException("metric 不能为空");
+        }
+        Grain effectiveGrain = parseGrain(grain);
+        List<ObservationRecord> records = coreQuery.latestObservations(metric.trim(), effectiveGrain);
+        Instant latestTs = records.stream()
+                .map(ObservationRecord::ts)
+                .max(Instant::compareTo)
+                .orElse(null);
+        List<ObservationItem> items = toItems(records);
+        return new LatestResponse(metric.trim(), effectiveGrain, latestTs, items.size(), items);
+    }
+
+    private static List<ObservationItem> toItems(List<ObservationRecord> records) {
+        return records.stream()
                 .map(r -> new ObservationItem(r.ts(), r.entityId(), r.value(), r.attrs(), r.sourceFileId()))
                 .toList();
-        return new ObservationsResponse(metric.trim(), effectiveGrain, effectiveFrom, effectiveTo, items.size(), items);
     }
 
     @ExceptionHandler(IllegalArgumentException.class)
@@ -136,6 +157,14 @@ class QueryController {
             Grain grain,
             Instant from,
             Instant to,
+            int count,
+            List<ObservationItem> items) {
+    }
+
+    record LatestResponse(
+            String metricId,
+            Grain grain,
+            Instant latestTs,
             int count,
             List<ObservationItem> items) {
     }

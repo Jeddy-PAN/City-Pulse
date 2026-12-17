@@ -22,7 +22,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
-/** QueryController 单元测试（无需 Docker）：参数默认值、校验与错误响应。 */
+/** QueryController 单元测试（无需 Docker）：参数默认值、latest 快照、校验与错误响应。 */
 class QueryControllerTests {
 
     private static final Instant FIXED_NOW = Instant.parse("2026-12-16T04:00:00Z");
@@ -54,6 +54,11 @@ class QueryControllerTests {
                         Map.of(),
                         fileId));
             }
+
+            @Override
+            public List<ObservationRecord> latestObservations(String metricId, Grain grain) {
+                return List.of();
+            }
         };
 
         MockMvc mvc = MockMvcBuilders.standaloneSetup(
@@ -78,6 +83,46 @@ class QueryControllerTests {
     }
 
     @Test
+    void latestReturnsMaxTimestampAndItems() throws Exception {
+        UUID fileId = UUID.fromString("0193d2a0-0000-7000-8000-000000000002");
+        Instant t1 = Instant.parse("2026-12-16T03:40:00Z");
+        Instant t2 = Instant.parse("2026-12-16T03:50:00Z");
+        CoreQuery stub = new CoreQuery() {
+            @Override
+            public List<MetricInfo> listMetrics() {
+                return List.of();
+            }
+
+            @Override
+            public List<EntityInfo> listEntities(String entityType) {
+                return List.of();
+            }
+
+            @Override
+            public List<ObservationRecord> queryObservations(ObservationQuery query) {
+                return List.of();
+            }
+
+            @Override
+            public List<ObservationRecord> latestObservations(String metricId, Grain grain) {
+                return List.of(
+                        new ObservationRecord(metricId, "weather_station:Chek Lap Kok", t1, grain, 21.5, Map.of(), fileId),
+                        new ObservationRecord(metricId, "weather_station:HK Observatory", t2, grain, 20.4, Map.of(), fileId));
+            }
+        };
+
+        MockMvc mvc = MockMvcBuilders.standaloneSetup(
+                new QueryController(stub, Clock.fixed(FIXED_NOW, ZoneOffset.UTC))).build();
+
+        mvc.perform(get("/api/v1/latest").param("metric", "weather.temperature"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.metricId").value("weather.temperature"))
+                .andExpect(jsonPath("$.grain").value("MIN_10"))
+                .andExpect(jsonPath("$.latestTs").value("2026-12-16T03:50:00Z"))
+                .andExpect(jsonPath("$.count").value(2));
+    }
+
+    @Test
     void invalidParametersReturnBadRequest() throws Exception {
         CoreQuery empty = new CoreQuery() {
             @Override
@@ -94,12 +139,21 @@ class QueryControllerTests {
             public List<ObservationRecord> queryObservations(ObservationQuery query) {
                 return List.of();
             }
+
+            @Override
+            public List<ObservationRecord> latestObservations(String metricId, Grain grain) {
+                return List.of();
+            }
         };
 
         MockMvc mvc = MockMvcBuilders.standaloneSetup(
                 new QueryController(empty, Clock.fixed(FIXED_NOW, ZoneOffset.UTC))).build();
 
         mvc.perform(get("/api/v1/observations"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").exists());
+
+        mvc.perform(get("/api/v1/latest"))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.error").exists());
 

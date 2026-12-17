@@ -99,6 +99,15 @@ class CoreIntegrationTests {
         assertThat(clkWind).hasSize(1);
         assertThat(clkWind.get(0).attrs()).containsEntry("wind_direction", "East");
 
+        // 各实体最新一条快照（DISTINCT ON）
+        List<ObservationRecord> latestTemp = query.latestObservations("weather.temperature", Grain.MIN_10);
+        assertThat(latestTemp).hasSize(2);
+        assertThat(latestTemp).extracting(ObservationRecord::entityId)
+                .containsExactly("weather_station:Chek Lap Kok", "weather_station:HK Observatory");
+        assertThat(latestTemp.get(0).value()).isEqualTo(21.7);
+        assertThat(latestTemp.get(1).ts()).isEqualTo(t2);
+        assertThat(latestTemp.get(1).value()).isEqualTo(20.3);
+
         // 拒绝非有限数值
         assertThatThrownBy(() -> new ObservationPoint(
                 temp.metricId(), hko.entityId(), t1, Grain.MIN_10, Double.NaN, Map.of(), file1))

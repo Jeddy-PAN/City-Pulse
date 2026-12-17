@@ -57,4 +57,10 @@ class CoreService implements CoreWriter, CoreQuery {
     public List<ObservationRecord> queryObservations(ObservationQuery query) {
         return repo.queryObservations(query);
     }
+
+    @Override
+    @Transactional(readOnly = true)
+    public List<ObservationRecord> latestObservations(String metricId, hk.citypulse.shared.time.Grain grain) {
+        return repo.latestObservations(metricId, grain);
+    }
 }
