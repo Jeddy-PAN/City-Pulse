@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef } from 'react';
-import * as echarts from 'echarts';
+import { echarts, type ECOption } from '../lib/echarts';
 import type { ObservationItem, WindowRange } from '../api/types';
 import {
+  escapeHtml,
   formatHktFull,
   formatHktShort,
   formatHktTime,
@@ -31,14 +32,6 @@ interface ChartPoint {
   value: [number, number];
   windDirection?: string;
   sourceFileId: string;
-}
-
-function escapeHtml(raw: string): string {
-  return raw
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
 }
 
 export function WeatherChart({
@@ -106,23 +99,23 @@ export function WeatherChart({
     }
 
     const showSymbol = range === '24h' && observations.length / selectedEntities.length <= 160;
-    const series: echarts.SeriesOption[] = selectedEntities.map((entityId, idx) => {
+    const series = selectedEntities.map((entityId, idx) => {
       const color = SERIES_PALETTE[idx % SERIES_PALETTE.length];
       return {
         name: stationName(entityId),
-        type: 'line',
+        type: 'line' as const,
         smooth: 0.15,
         showSymbol,
         symbolSize: 4,
         connectNulls: false,
         lineStyle: { width: 2, color },
         itemStyle: { color },
-        emphasis: { focus: 'series' },
+        emphasis: { focus: 'series' as const },
         data: groupedSeries.get(entityId) ?? [],
       };
     });
 
-    const option: echarts.EChartsOption = {
+    const option: ECOption = {
       animationDuration: 280,
       grid: {
         top: 22,
@@ -315,10 +308,22 @@ export function WeatherChart({
       </div>
 
       {/* Chart Canvas & Overlays */}
-      <div className="relative h-[400px] w-full px-2 py-2 sm:h-[430px]">
+      <div className="relative h-[360px] w-full px-2 py-2 sm:h-[396px]">
         <div ref={containerRef} className="h-full w-full" />
 
-        {loading && (
+        {loading && observations.length === 0 && selectedEntities.length > 0 && (
+          <div className="pointer-events-none absolute inset-4 flex flex-col justify-between rounded-md bg-white/75 p-4">
+            <div className="h-3 w-40 animate-pulse rounded bg-[#EFEEEA]" />
+            <div className="my-auto space-y-3">
+              <div className="h-px w-full bg-[#F0EFEA]" />
+              <div className="h-24 w-full animate-pulse rounded bg-[#F5F4F0]" />
+              <div className="h-px w-full bg-[#F0EFEA]" />
+            </div>
+            <div className="h-4 w-full animate-pulse rounded bg-[#F0EFEA]" />
+          </div>
+        )}
+
+        {loading && observations.length > 0 && (
           <div className="pointer-events-none absolute right-5 top-4 rounded-md border border-[#E8E7E3] bg-white/95 px-2.5 py-1 text-xs text-[#6E6D69]">
             正在加载时序数据...
           </div>

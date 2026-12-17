@@ -45,7 +45,7 @@ export function StationRanking({
   }, [items, descending, search]);
 
   return (
-    <aside className="flex h-[520px] flex-col rounded-[10px] border border-[#E8E7E3] bg-white lg:h-[538px]">
+    <aside className="flex h-[460px] flex-col rounded-[10px] border border-[#E8E7E3] bg-white lg:h-[504px]">
       {/* Header */}
       <div className="flex items-center justify-between gap-2 border-b border-[#EFECE6] px-4 py-3.5">
         <div>

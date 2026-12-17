@@ -1,4 +1,5 @@
 import type {
+  EntitiesResponse,
   Grain,
   LatestResponse,
   MetricsResponse,
@@ -24,6 +25,18 @@ async function getJson<T>(url: string, signal?: AbortSignal): Promise<T> {
 
 export function fetchMetrics(signal?: AbortSignal): Promise<MetricsResponse> {
   return getJson<MetricsResponse>('/api/v1/metrics', signal);
+}
+
+export function fetchEntities(
+  type?: string,
+  signal?: AbortSignal,
+): Promise<EntitiesResponse> {
+  const params = new URLSearchParams();
+  if (type) {
+    params.set('type', type);
+  }
+  const qs = params.toString();
+  return getJson<EntitiesResponse>(qs ? `/api/v1/entities?${qs}` : '/api/v1/entities', signal);
 }
 
 export function fetchLatest(

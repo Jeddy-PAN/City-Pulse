@@ -1,0 +1,78 @@
+import type { ObservationItem } from '../api/types';
+import { formatHktFull } from './format';
+
+export interface CsvExportRow {
+  ts: string;
+  metricId: string;
+  entityId: string;
+  value: number;
+  unit: string;
+  attrs: Record<string, string>;
+  sourceFileId: string;
+}
+
+const CSV_HEADER = [
+  'ts_hkt',
+  'ts_utc',
+  'metric_id',
+  'entity_id',
+  'value',
+  'unit',
+  'wind_direction',
+  'source_file_id',
+];
+
+export function escapeCsvCell(raw: string): string {
+  if (/[",\r\n]/.test(raw)) {
+    return `"${raw.replace(/"/g, '""')}"`;
+  }
+  return raw;
+}
+
+export function toCsvRows(
+  metricId: string,
+  unit: string,
+  items: ObservationItem[],
+): CsvExportRow[] {
+  return items.map((item) => ({
+    ts: item.ts,
+    metricId,
+    entityId: item.entityId,
+    value: item.value,
+    unit,
+    attrs: item.attrs,
+    sourceFileId: item.sourceFileId,
+  }));
+}
+
+export function buildObservationsCsv(rows: CsvExportRow[]): string {
+  const lines = [CSV_HEADER.join(',')];
+  for (const r of rows) {
+    const tsHkt = formatHktFull(r.ts).replace(/ HKT$/, '');
+    const cells = [
+      tsHkt,
+      r.ts,
+      r.metricId,
+      r.entityId,
+      String(r.value),
+      r.unit,
+      r.attrs?.wind_direction ?? '',
+      r.sourceFileId,
+    ].map(escapeCsvCell);
+    lines.push(cells.join(','));
+  }
+  return `\uFEFF${lines.join('\r\n')}\r\n`;
+}
+
+export function downloadCsv(filename: string, csvContent: string): void {
+  const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  link.style.display = 'none';
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}

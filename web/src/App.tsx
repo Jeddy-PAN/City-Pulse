@@ -1,31 +1,69 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { fetchLatest, fetchMetrics, fetchObservations } from './api/client';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  fetchEntities,
+  fetchLatest,
+  fetchMetrics,
+  fetchObservations,
+} from './api/client';
 import type {
+  EntityInfo,
   LatestResponse,
   MetricInfo,
   ObservationItem,
   WindowRange,
 } from './api/types';
 import { KpiGrid } from './components/KpiGrid';
+import { StationPulseView } from './components/StationPulseView';
 import { StationRanking } from './components/StationRanking';
 import { WeatherChart } from './components/WeatherChart';
+import {
+  buildObservationsCsv,
+  downloadCsv,
+  toCsvRows,
+  type CsvExportRow,
+} from './lib/csv';
 import {
   computeWindowBounds,
   formatHktFull,
   getMetricMeta,
   MAX_SELECTED_STATIONS,
+  METRIC_ORDER,
   pickDefaultEntities,
   sortMetrics,
+  stationName,
 } from './lib/format';
+import { parseUrlState, syncUrlState, type ViewMode } from './lib/urlState';
 
 const WINDOWS: WindowRange[] = ['24h', '3d', '7d'];
 
+function resolveStationId(
+  token: string | null,
+  entities: EntityInfo[],
+): string | null {
+  if (!token) return null;
+  const exact = entities.find((e) => e.entityId === token);
+  if (exact) return exact.entityId;
+  const byName = entities.find((e) => e.nameEn === token);
+  return byName ? byName.entityId : null;
+}
+
 export function App() {
+  const [initialUrl] = useState(() => parseUrlState(window.location.search));
+  const pendingUrlMetricRef = useRef<string | null>(initialUrl.metric);
+  const pendingUrlStationsRef = useRef<string[]>(initialUrl.stations);
+  const pendingUrlStationRef = useRef<string | null>(initialUrl.station);
+
+  const [view, setView] = useState<ViewMode>(initialUrl.view);
+  const [range, setRange] = useState<WindowRange>(initialUrl.window);
+  const [refreshTick, setRefreshTick] = useState(0);
+
   const [metrics, setMetrics] = useState<MetricInfo[]>([]);
   const [metricsError, setMetricsError] = useState<string | null>(null);
   const [selectedMetricId, setSelectedMetricId] = useState<string>('');
-  const [range, setRange] = useState<WindowRange>('24h');
-  const [refreshTick, setRefreshTick] = useState(0);
+
+  const [entities, setEntities] = useState<EntityInfo[]>([]);
+  const [entitiesLoading, setEntitiesLoading] = useState(false);
+  const [selectedStationId, setSelectedStationId] = useState<string>('');
 
   const [latest, setLatest] = useState<LatestResponse | null>(null);
   const [latestLoading, setLatestLoading] = useState(false);
@@ -37,7 +75,11 @@ export function App() {
   const [obsError, setObsError] = useState<string | null>(null);
   const [selectionHint, setSelectionHint] = useState<string | null>(null);
 
-  // Load metric catalog once (and on manual refresh if empty)
+  const [stationSeries, setStationSeries] = useState<Record<string, ObservationItem[]>>({});
+  const [stationLoading, setStationLoading] = useState(false);
+  const [stationError, setStationError] = useState<string | null>(null);
+
+  // Load metric catalog
   useEffect(() => {
     const ac = new AbortController();
     fetchMetrics(ac.signal)
@@ -45,8 +87,13 @@ export function App() {
         const sorted = sortMetrics(res.items);
         setMetrics(sorted);
         setMetricsError(null);
+        const urlMetric = pendingUrlMetricRef.current;
+        pendingUrlMetricRef.current = null;
         setSelectedMetricId((prev) => {
           if (prev && sorted.some((m) => m.metricId === prev)) return prev;
+          if (urlMetric && sorted.some((m) => m.metricId === urlMetric)) {
+            return urlMetric;
+          }
           const temp = sorted.find((m) => m.metricId === 'weather.temperature');
           return temp?.metricId ?? sorted[0]?.metricId ?? '';
         });
@@ -58,16 +105,52 @@ export function App() {
     return () => ac.abort();
   }, [refreshTick]);
 
+  // Load weather station directory
+  useEffect(() => {
+    const ac = new AbortController();
+    setEntitiesLoading(true);
+    fetchEntities('weather_station', ac.signal)
+      .then((res) => {
+        const sorted = [...res.items].sort((a, b) => a.nameEn.localeCompare(b.nameEn));
+        setEntities(sorted);
+        setEntitiesLoading(false);
+        const urlStation = pendingUrlStationRef.current;
+        pendingUrlStationRef.current = null;
+        const matchedUrl = resolveStationId(urlStation, sorted);
+        setSelectedStationId((prev) => {
+          if (prev && sorted.some((e) => e.entityId === prev)) return prev;
+          if (matchedUrl) return matchedUrl;
+          return (
+            resolveStationId('HK Observatory', sorted) ??
+            resolveStationId('Chek Lap Kok', sorted) ??
+            sorted[0]?.entityId ??
+            ''
+          );
+        });
+      })
+      .catch((err: unknown) => {
+        if (ac.signal.aborted) return;
+        setEntitiesLoading(false);
+        setMetricsError((prev) => prev ?? (err instanceof Error ? err.message : '监测站列表加载失败'));
+      });
+    return () => ac.abort();
+  }, [refreshTick]);
+
+  const metricMap = useMemo(
+    () => new Map(metrics.map((m) => [m.metricId, m])),
+    [metrics],
+  );
+
   const currentMetric = useMemo(
-    () => metrics.find((m) => m.metricId === selectedMetricId),
-    [metrics, selectedMetricId],
+    () => metricMap.get(selectedMetricId),
+    [metricMap, selectedMetricId],
   );
   const meta = useMemo(
     () => getMetricMeta(currentMetric, selectedMetricId),
     [currentMetric, selectedMetricId],
   );
 
-  // Load latest snapshot whenever metric or refresh changes
+  // Load latest snapshot (also supplies latestTs anchor for both views)
   useEffect(() => {
     if (!selectedMetricId) return;
     const ac = new AbortController();
@@ -80,6 +163,25 @@ export function App() {
         setLatest(res);
         setLatestLoading(false);
         const available = new Set(res.items.map((item) => item.entityId));
+        const byShortName = new Map(
+          res.items.map((item) => [stationName(item.entityId), item.entityId]),
+        );
+
+        const urlStations = pendingUrlStationsRef.current;
+        pendingUrlStationsRef.current = [];
+        if (urlStations.length > 0) {
+          const resolved = urlStations
+            .map((token) =>
+              available.has(token) ? token : byShortName.get(token) ?? null,
+            )
+            .filter((id): id is string => id !== null)
+            .slice(0, MAX_SELECTED_STATIONS);
+          if (resolved.length > 0) {
+            setSelectedEntities(resolved);
+            return;
+          }
+        }
+
         setSelectedEntities((prev) => {
           const retained = prev.filter((id) => available.has(id));
           if (retained.length > 0) return retained;
@@ -100,8 +202,9 @@ export function App() {
     return computeWindowBounds(latest.latestTs, range);
   }, [latest?.latestTs, range]);
 
-  // Load multi-station time series whenever metric, selected entities, or window changes
+  // Overview mode: load selected stations time series
   useEffect(() => {
+    if (view !== 'overview') return;
     if (!selectedMetricId || !windowBounds || selectedEntities.length === 0) {
       setObservations([]);
       setObsLoading(false);
@@ -134,7 +237,77 @@ export function App() {
       });
 
     return () => ac.abort();
-  }, [selectedMetricId, currentMetric?.grain, windowBounds, selectedEntities, refreshTick]);
+  }, [view, selectedMetricId, currentMetric?.grain, windowBounds, selectedEntities, refreshTick]);
+
+  // Station mode: parallel fetch all 6 metrics for the selected station
+  useEffect(() => {
+    if (view !== 'station') return;
+    if (!selectedStationId || !windowBounds) {
+      setStationSeries({});
+      setStationLoading(false);
+      setStationError(null);
+      return;
+    }
+    const targetMetrics = metrics.length > 0 ? metrics.map((m) => m.metricId) : METRIC_ORDER;
+    const ac = new AbortController();
+    setStationSeries({});
+    setStationLoading(true);
+    setStationError(null);
+
+    Promise.all(
+      targetMetrics.map((metricId) =>
+        fetchObservations(
+          {
+            metric: metricId,
+            entities: [selectedStationId],
+            from: windowBounds.from,
+            to: windowBounds.to,
+            grain: metricMap.get(metricId)?.grain,
+            limit: 10000,
+          },
+          ac.signal,
+        ).then((res) => [metricId, res.items] as const),
+      ),
+    )
+      .then((entries) => {
+        const next: Record<string, ObservationItem[]> = {};
+        for (const [metricId, items] of entries) {
+          next[metricId] = items;
+        }
+        setStationSeries(next);
+        setStationLoading(false);
+      })
+      .catch((err: unknown) => {
+        if (ac.signal.aborted) return;
+        setStationLoading(false);
+        setStationError(err instanceof Error ? err.message : '单站多维数据加载失败');
+      });
+
+    return () => ac.abort();
+  }, [view, selectedStationId, windowBounds, metrics, metricMap, refreshTick]);
+
+  // Sync URL query parameters once active selections are initialized
+  useEffect(() => {
+    if (view === 'overview') {
+      if (!selectedMetricId || latest === null) return;
+      syncUrlState({
+        view,
+        metric: selectedMetricId,
+        window: range,
+        stations: selectedEntities.map(stationName),
+        station: selectedStationId || null,
+      });
+    } else {
+      if (!selectedStationId) return;
+      syncUrlState({
+        view,
+        metric: selectedMetricId || null,
+        window: range,
+        stations: selectedEntities.map(stationName),
+        station: selectedStationId,
+      });
+    }
+  }, [view, selectedMetricId, range, selectedEntities, selectedStationId, latest]);
 
   const handleToggleStation = useCallback((entityId: string) => {
     setSelectionHint(null);
@@ -169,22 +342,83 @@ export function App() {
     setRefreshTick((t) => t + 1);
   }, []);
 
+  const exportRows = useMemo<CsvExportRow[]>(() => {
+    if (view === 'overview') {
+      return toCsvRows(selectedMetricId, meta.unitLabel, observations);
+    }
+    const orderedIds = metrics.length > 0 ? metrics.map((m) => m.metricId) : METRIC_ORDER;
+    const rows: CsvExportRow[] = [];
+    for (const metricId of orderedIds) {
+      const items = stationSeries[metricId] ?? [];
+      if (items.length === 0) continue;
+      const unitLabel = getMetricMeta(metricMap.get(metricId), metricId).unitLabel;
+      rows.push(...toCsvRows(metricId, unitLabel, items));
+    }
+    rows.sort((a, b) => a.ts.localeCompare(b.ts) || a.metricId.localeCompare(b.metricId));
+    return rows;
+  }, [view, selectedMetricId, meta.unitLabel, observations, metrics, stationSeries, metricMap]);
+
+  const handleExportCsv = useCallback(() => {
+    if (exportRows.length === 0) return;
+    const csv = buildObservationsCsv(exportRows);
+    const filename = `city-pulse_${view}_${range}.csv`;
+    downloadCsv(filename, csv);
+  }, [exportRows, view, range]);
+
+  const isBusy = latestLoading || (view === 'overview' ? obsLoading : stationLoading);
+
   return (
     <div className="min-h-screen bg-[#FBFBFA] text-[#1D2022]">
       {/* Top Control Bar */}
       <header className="sticky top-0 z-20 border-b border-[#E8E7E3] bg-[#FBFBFA]/95 backdrop-blur-sm">
         <div className="mx-auto max-w-7xl px-4 py-4 sm:px-6 lg:px-8">
-          <div className="flex flex-wrap items-center justify-between gap-4">
-            <div className="flex items-baseline gap-3">
-              <h1 className="text-lg font-semibold tracking-tight text-[#1D2022] sm:text-xl">
-                City Pulse
-              </h1>
-              <span className="text-xs font-medium text-[#6E6D69] sm:text-sm">
-                香港城市脉搏 · 实时气象监测
-              </span>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-3">
+              <div className="flex items-baseline gap-2.5">
+                <h1 className="text-lg font-semibold tracking-tight text-[#1D2022] sm:text-xl">
+                  City Pulse
+                </h1>
+                <span className="text-xs font-medium text-[#6E6D69] sm:text-sm">
+                  香港城市脉搏 · 实时气象监测
+                </span>
+              </div>
+
+              {/* View Mode Switcher */}
+              <div
+                className="inline-flex rounded-md border border-[#E2E0DA] bg-white p-0.5"
+                role="tablist"
+                aria-label="看板视图"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={view === 'overview'}
+                  onClick={() => setView('overview')}
+                  className={`rounded px-2.5 py-1 text-xs font-medium transition-colors ${
+                    view === 'overview'
+                      ? 'bg-[#1D2022] text-white'
+                      : 'text-[#575652] hover:bg-[#F5F4F0]'
+                  }`}
+                >
+                  全港对比
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={view === 'station'}
+                  onClick={() => setView('station')}
+                  className={`rounded px-2.5 py-1 text-xs font-medium transition-colors ${
+                    view === 'station'
+                      ? 'bg-[#1D2022] text-white'
+                      : 'text-[#575652] hover:bg-[#F5F4F0]'
+                  }`}
+                >
+                  单站脉搏
+                </button>
+              </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2.5 text-xs">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
               <div className="inline-flex items-center gap-2 rounded-md border border-[#E8E7E3] bg-white px-3 py-1.5 text-[#575652]">
                 <span className="h-1.5 w-1.5 rounded-full bg-[#346538]" />
                 <span>最新观测</span>
@@ -195,13 +429,32 @@ export function App() {
 
               <button
                 type="button"
+                onClick={handleExportCsv}
+                disabled={exportRows.length === 0 || isBusy}
+                className="inline-flex items-center gap-1.5 rounded-md border border-[#E2E0DA] bg-white px-3 py-1.5 font-medium text-[#1D2022] transition-colors hover:bg-[#F3F2EE] disabled:cursor-not-allowed disabled:opacity-50"
+                title={exportRows.length > 0 ? `导出 ${exportRows.length} 条观测记录` : '当前视图暂无可导出数据'}
+              >
+                <svg
+                  viewBox="0 0 16 16"
+                  className="h-3.5 w-3.5"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.5"
+                >
+                  <path d="M8 2.5v7.5M5 7.5L8 10.5l3-3M3 13h10" />
+                </svg>
+                <span>导出 CSV</span>
+              </button>
+
+              <button
+                type="button"
                 onClick={handleRefresh}
-                disabled={latestLoading || obsLoading}
+                disabled={isBusy}
                 className="inline-flex items-center gap-1.5 rounded-md border border-[#E2E0DA] bg-white px-3 py-1.5 font-medium text-[#1D2022] transition-colors hover:bg-[#F3F2EE] disabled:opacity-60"
               >
                 <svg
                   viewBox="0 0 16 16"
-                  className={`h-3.5 w-3.5 ${latestLoading || obsLoading ? 'animate-spin' : ''}`}
+                  className={`h-3.5 w-3.5 ${isBusy ? 'animate-spin' : ''}`}
                   fill="none"
                   stroke="currentColor"
                   strokeWidth="1.5"
@@ -213,37 +466,43 @@ export function App() {
             </div>
           </div>
 
-          {/* Metric & Time Window Controls */}
-          <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-1.5" role="tablist" aria-label="气象指标">
-              {metrics.map((m) => {
-                const mMeta = getMetricMeta(m);
-                const active = m.metricId === selectedMetricId;
-                return (
-                  <button
-                    key={m.metricId}
-                    type="button"
-                    role="tab"
-                    aria-selected={active}
-                    onClick={() => setSelectedMetricId(m.metricId)}
-                    className={`rounded-md border px-3 py-1.5 text-xs font-medium transition-colors ${
-                      active
-                        ? 'border-[#1D2022] bg-[#1D2022] text-white'
-                        : 'border-[#E5E3DD] bg-white text-[#4B4A46] hover:border-[#D4D2CC] hover:bg-[#F5F4F0]'
-                    }`}
-                  >
-                    <span>{mMeta.labelZh}</span>
-                    <span
-                      className={`ml-1.5 font-mono text-[10px] ${
-                        active ? 'text-[#C8C7C2]' : 'text-[#8C8B85]'
+          {/* Sub-Controls: Metric Tabs (overview) + Shared Time Window */}
+          <div className="mt-3.5 flex flex-wrap items-center justify-between gap-3">
+            {view === 'overview' ? (
+              <div className="flex flex-wrap items-center gap-1.5" role="tablist" aria-label="气象指标">
+                {metrics.map((m) => {
+                  const mMeta = getMetricMeta(m);
+                  const active = m.metricId === selectedMetricId;
+                  return (
+                    <button
+                      key={m.metricId}
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      onClick={() => setSelectedMetricId(m.metricId)}
+                      className={`rounded-md border px-3 py-1.5 text-xs font-medium transition-colors ${
+                        active
+                          ? 'border-[#1D2022] bg-[#1D2022] text-white'
+                          : 'border-[#E5E3DD] bg-white text-[#4B4A46] hover:border-[#D4D2CC] hover:bg-[#F5F4F0]'
                       }`}
                     >
-                      {mMeta.unitLabel}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
+                      <span>{mMeta.labelZh}</span>
+                      <span
+                        className={`ml-1.5 font-mono text-[10px] ${
+                          active ? 'text-[#C8C7C2]' : 'text-[#8C8B85]'
+                        }`}
+                      >
+                        {mMeta.unitLabel}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            ) : (
+              <p className="text-xs text-[#6E6D69]">
+                单站多维演变：同步查看温湿度、风力与气压能见度（时间轴与缩放已联动）
+              </p>
+            )}
 
             <div
               className="inline-flex rounded-md border border-[#E5E3DD] bg-white p-0.5"
@@ -273,7 +532,7 @@ export function App() {
       </header>
 
       {/* Main Content */}
-      <main className="mx-auto max-w-7xl space-y-4 px-4 py-6 sm:px-6 lg:px-8">
+      <main className="mx-auto max-w-7xl space-y-4 px-4 py-5 sm:px-6 lg:px-8">
         {(metricsError || latestError) && (
           <div className="flex items-center justify-between gap-3 rounded-[10px] border border-[#F2C6C6] bg-[#FDEBEC] px-4 py-3 text-xs text-[#9F2F2D]">
             <span>数据请求异常：{metricsError || latestError}</span>
@@ -287,49 +546,68 @@ export function App() {
           </div>
         )}
 
-        {selectionHint && (
-          <div className="rounded-[10px] border border-[#EADDB8] bg-[#FBF3DB] px-4 py-2 text-xs text-[#956400]">
-            {selectionHint}
-          </div>
-        )}
+        {view === 'overview' ? (
+          <>
+            {selectionHint && (
+              <div className="rounded-[10px] border border-[#EADDB8] bg-[#FBF3DB] px-4 py-2 text-xs text-[#956400]">
+                {selectionHint}
+              </div>
+            )}
 
-        <KpiGrid
-          items={latest?.items ?? []}
-          latestTs={latest?.latestTs ?? null}
-          meta={meta}
-          grain={currentMetric?.grain ?? latest?.grain ?? 'MIN_10'}
-          loading={latestLoading}
-          onToggleStation={handleToggleStation}
-        />
-
-        <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-          <div className="lg:col-span-8">
-            <WeatherChart
-              meta={meta}
-              range={range}
-              selectedEntities={selectedEntities}
-              observations={observations}
-              fromIso={windowBounds?.from ?? null}
-              toIso={windowBounds?.to ?? null}
-              loading={obsLoading}
-              error={obsError}
-              onRemoveEntity={handleRemoveEntity}
-              onResetDefault={handleResetDefault}
-              onClearAll={handleClearAll}
-              onRetry={handleRefresh}
-            />
-          </div>
-
-          <div className="lg:col-span-4">
-            <StationRanking
+            <KpiGrid
               items={latest?.items ?? []}
+              latestTs={latest?.latestTs ?? null}
               meta={meta}
-              selectedEntities={selectedEntities}
+              grain={currentMetric?.grain ?? latest?.grain ?? 'MIN_10'}
               loading={latestLoading}
               onToggleStation={handleToggleStation}
             />
-          </div>
-        </div>
+
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+              <div className="lg:col-span-8">
+                <WeatherChart
+                  meta={meta}
+                  range={range}
+                  selectedEntities={selectedEntities}
+                  observations={observations}
+                  fromIso={windowBounds?.from ?? null}
+                  toIso={windowBounds?.to ?? null}
+                  loading={obsLoading}
+                  error={obsError}
+                  onRemoveEntity={handleRemoveEntity}
+                  onResetDefault={handleResetDefault}
+                  onClearAll={handleClearAll}
+                  onRetry={handleRefresh}
+                />
+              </div>
+
+              <div className="lg:col-span-4">
+                <StationRanking
+                  items={latest?.items ?? []}
+                  meta={meta}
+                  selectedEntities={selectedEntities}
+                  loading={latestLoading}
+                  onToggleStation={handleToggleStation}
+                />
+              </div>
+            </div>
+          </>
+        ) : (
+          <StationPulseView
+            entities={entities}
+            entitiesLoading={entitiesLoading}
+            selectedStationId={selectedStationId}
+            onSelectStation={setSelectedStationId}
+            metrics={metrics}
+            seriesByMetric={stationSeries}
+            range={range}
+            fromIso={windowBounds?.from ?? null}
+            toIso={windowBounds?.to ?? null}
+            loading={stationLoading}
+            error={stationError}
+            onRetry={handleRefresh}
+          />
+        )}
       </main>
 
       {/* Compliance Footer (D00 §11) */}
