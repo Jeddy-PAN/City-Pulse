@@ -2,6 +2,7 @@ package hk.citypulse.query.internal;
 
 import hk.citypulse.query.internal.MartQuery.AnalysisRunItem;
 import hk.citypulse.query.internal.MartQuery.AnomalyItem;
+import hk.citypulse.query.internal.MartQuery.BorderDailyFlowItem;
 import hk.citypulse.query.internal.MartQuery.DailySummaryItem;
 import hk.citypulse.query.internal.MartQuery.UhiItem;
 import hk.citypulse.shared.time.Grain;
@@ -38,6 +39,8 @@ class AnalyticsController {
     private static final int MAX_AVAILABLE_DAYS = 30;
     private static final int DEFAULT_RUNS_LIMIT = 10;
     private static final int MAX_RUNS_LIMIT = 50;
+    private static final int DEFAULT_BORDER_DAYS = 90;
+    private static final int MAX_BORDER_DAYS = 2500;
 
     private static final Set<String> ALLOWED_DETECTORS = Set.of("spatial_mad", "temporal_jump");
     private static final Set<String> ALLOWED_SEVERITIES = Set.of("info", "warning", "critical");
@@ -120,6 +123,15 @@ class AnalyticsController {
         return new RunsResponse(items.size(), items);
     }
 
+    @GetMapping("/border-insights")
+    BorderInsightsResponse borderInsights(@RequestParam(required = false) Integer days) {
+        int parsedDays = parsePositiveBounded(days, DEFAULT_BORDER_DAYS, MAX_BORDER_DAYS, "days");
+        List<BorderDailyFlowItem> daily = mart.queryBorderDailyFlow(parsedDays);
+        Map<String, Map<String, Object>> summaries = mart.queryBorderSummaries();
+        AnalysisRunItem latestRun = mart.findLatestBorderRun().orElse(null);
+        return new BorderInsightsResponse(parsedDays, daily.size(), daily, summaries, latestRun);
+    }
+
     @ExceptionHandler(IllegalArgumentException.class)
     ResponseEntity<Map<String, String>> badRequest(IllegalArgumentException e) {
         return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
@@ -163,13 +175,18 @@ class AnalyticsController {
     }
 
     private static int parseLimit(Integer limit, int defaultLimit, int maxLimit) {
-        if (limit == null) {
-            return defaultLimit;
+        return parsePositiveBounded(limit, defaultLimit, maxLimit, "limit");
+    }
+
+    private static int parsePositiveBounded(
+            Integer value, int defaultValue, int maxValue, String paramName) {
+        if (value == null) {
+            return defaultValue;
         }
-        if (limit <= 0) {
-            throw new IllegalArgumentException("limit 必须大于 0");
+        if (value <= 0) {
+            throw new IllegalArgumentException(paramName + " 必须大于 0");
         }
-        return Math.min(limit, maxLimit);
+        return Math.min(value, maxValue);
     }
 
     private static String normalizeOptional(String raw) {
@@ -217,5 +234,13 @@ class AnalyticsController {
     }
 
     record RunsResponse(int count, List<AnalysisRunItem> items) {
+    }
+
+    record BorderInsightsResponse(
+            int days,
+            int count,
+            List<BorderDailyFlowItem> daily,
+            Map<String, Map<String, Object>> summaries,
+            AnalysisRunItem latestRun) {
     }
 }

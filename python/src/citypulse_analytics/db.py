@@ -1,18 +1,21 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid5, NAMESPACE_URL
+from zoneinfo import ZoneInfo
 import psycopg
 from psycopg.types.json import Jsonb
 
 if TYPE_CHECKING:
     from citypulse_analytics.jobs.anomaly import AnomalyRow
+    from citypulse_analytics.jobs.border_flow import BorderDailyFlowRow, BorderSummaryMetricRow
     from citypulse_analytics.jobs.daily_summary import DailySummaryRow
     from citypulse_analytics.jobs.uhi import UhiRow
 
 _ANOMALY_NS = uuid5(NAMESPACE_URL, "https://citypulse.hk/mart/anomaly_event")
+_HKT = ZoneInfo("Asia/Hong_Kong")
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,6 +26,15 @@ class ObservationRow:
     grain: str
     value: float
     attrs: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class DailyWeatherFeature:
+    day_hkt: date
+    mean_temp: float | None
+    max_temp: float | None
+    max_gust: float | None
+    min_visibility: float | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,9 +57,19 @@ def _utc(dt: datetime) -> datetime:
     return dt.astimezone(timezone.utc)
 
 
-def max_observation_ts(conn: psycopg.Connection[Any]) -> datetime | None:
+def max_observation_ts(
+    conn: psycopg.Connection[Any],
+    *,
+    metric_prefix: str | None = None,
+) -> datetime | None:
     with conn.cursor() as cur:
-        cur.execute("SELECT max(ts) FROM core.observation")
+        if metric_prefix:
+            cur.execute(
+                "SELECT max(ts) FROM core.observation WHERE metric_id LIKE %s",
+                (f"{metric_prefix}%",),
+            )
+        else:
+            cur.execute("SELECT max(ts) FROM core.observation")
         row = cur.fetchone()
     if not row or row[0] is None:
         return None
@@ -58,16 +80,28 @@ def fetch_observations(
     conn: psycopg.Connection[Any],
     window_from: datetime,
     window_to: datetime,
+    *,
+    metric_prefix: str | None = None,
+    grain: str | None = None,
 ) -> list[ObservationRow]:
+    clauses = ["ts >= %s", "ts < %s"]
+    params: list[Any] = [_utc(window_from), _utc(window_to)]
+    if metric_prefix:
+        clauses.append("metric_id LIKE %s")
+        params.append(f"{metric_prefix}%")
+    if grain:
+        clauses.append("grain = %s")
+        params.append(grain)
+    where_sql = " AND ".join(clauses)
     with conn.cursor() as cur:
         cur.execute(
-            """
+            f"""
             SELECT metric_id, entity_id, ts, grain, value, attrs
             FROM core.observation
-            WHERE ts >= %s AND ts < %s
+            WHERE {where_sql}
             ORDER BY ts ASC, entity_id ASC
             """,
-            (_utc(window_from), _utc(window_to)),
+            params,
         )
         rows = cur.fetchall()
     return [
@@ -81,6 +115,49 @@ def fetch_observations(
         )
         for r in rows
     ]
+
+
+def fetch_daily_weather_features(
+    conn: psycopg.Connection[Any],
+    day_from: date,
+    day_to: date,
+) -> dict[date, DailyWeatherFeature]:
+    """Aggregate HKT daily weather features in SQL over core.observation without loading 10-min rows."""
+    if day_from > day_to:
+        return {}
+    utc_from = datetime(day_from.year, day_from.month, day_from.day, 0, 0, tzinfo=_HKT).astimezone(
+        timezone.utc
+    )
+    utc_to = (
+        datetime(day_to.year, day_to.month, day_to.day, 0, 0, tzinfo=_HKT) + timedelta(days=1)
+    ).astimezone(timezone.utc)
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT (ts AT TIME ZONE 'Asia/Hong_Kong')::date AS day_hkt,
+                   avg(value) FILTER (WHERE metric_id = 'weather.temperature') AS mean_temp,
+                   max(value) FILTER (WHERE metric_id = 'weather.temperature') AS max_temp,
+                   max(value) FILTER (WHERE metric_id = 'weather.wind.gust') AS max_gust,
+                   min(value) FILTER (WHERE metric_id = 'weather.visibility') AS min_visibility
+            FROM core.observation
+            WHERE metric_id IN ('weather.temperature', 'weather.wind.gust', 'weather.visibility')
+              AND ts >= %s AND ts < %s
+            GROUP BY 1
+            ORDER BY 1 ASC
+            """,
+            (utc_from, utc_to),
+        )
+        rows = cur.fetchall()
+    return {
+        r[0]: DailyWeatherFeature(
+            day_hkt=r[0],
+            mean_temp=float(r[1]) if r[1] is not None else None,
+            max_temp=float(r[2]) if r[2] is not None else None,
+            max_gust=float(r[3]) if r[3] is not None else None,
+            min_visibility=float(r[4]) if r[4] is not None else None,
+        )
+        for r in rows
+    }
 
 
 def create_run(
@@ -318,6 +395,126 @@ def upsert_anomalies(
                 z_score = EXCLUDED.z_score,
                 severity = EXCLUDED.severity,
                 details = EXCLUDED.details,
+                run_id = EXCLUDED.run_id,
+                algo_version = EXCLUDED.algo_version,
+                updated_at = now()
+            """,
+            params,
+        )
+    return len(ordered)
+
+
+def upsert_border_daily_flow(
+    conn: psycopg.Connection[Any],
+    rows: list[BorderDailyFlowRow],
+    *,
+    run_id: UUID,
+    algo_version: str,
+) -> int:
+    if not rows:
+        return 0
+    ordered = sorted(rows, key=lambda r: r.day_hkt)
+    params = [
+        (
+            r.day_hkt,
+            r.day_type,
+            r.active_ports,
+            r.arrival_total,
+            r.departure_total,
+            r.net_flow,
+            r.total_traffic,
+            r.hk_residents_total,
+            r.mainland_visitors_total,
+            r.other_visitors_total,
+            r.rolling_7d_total,
+            r.top_port_entity_id,
+            r.top_port_total,
+            r.weather_mean_temp,
+            r.weather_max_temp,
+            r.weather_max_gust,
+            r.weather_min_visibility,
+            r.weather_flag,
+            run_id,
+            algo_version,
+        )
+        for r in ordered
+    ]
+    with conn.cursor() as cur:
+        cur.executemany(
+            """
+            INSERT INTO mart.border_daily_flow (
+                day_hkt, day_type, active_ports,
+                arrival_total, departure_total, net_flow, total_traffic,
+                hk_residents_total, mainland_visitors_total, other_visitors_total,
+                rolling_7d_total, top_port_entity_id, top_port_total,
+                weather_mean_temp, weather_max_temp, weather_max_gust, weather_min_visibility,
+                weather_flag, run_id, algo_version
+            ) VALUES (
+                %s, %s, %s,
+                %s, %s, %s, %s,
+                %s, %s, %s,
+                %s, %s, %s,
+                %s, %s, %s, %s,
+                %s, %s, %s
+            )
+            ON CONFLICT (day_hkt) DO UPDATE SET
+                day_type = EXCLUDED.day_type,
+                active_ports = EXCLUDED.active_ports,
+                arrival_total = EXCLUDED.arrival_total,
+                departure_total = EXCLUDED.departure_total,
+                net_flow = EXCLUDED.net_flow,
+                total_traffic = EXCLUDED.total_traffic,
+                hk_residents_total = EXCLUDED.hk_residents_total,
+                mainland_visitors_total = EXCLUDED.mainland_visitors_total,
+                other_visitors_total = EXCLUDED.other_visitors_total,
+                rolling_7d_total = EXCLUDED.rolling_7d_total,
+                top_port_entity_id = EXCLUDED.top_port_entity_id,
+                top_port_total = EXCLUDED.top_port_total,
+                weather_mean_temp = EXCLUDED.weather_mean_temp,
+                weather_max_temp = EXCLUDED.weather_max_temp,
+                weather_max_gust = EXCLUDED.weather_max_gust,
+                weather_min_visibility = EXCLUDED.weather_min_visibility,
+                weather_flag = EXCLUDED.weather_flag,
+                run_id = EXCLUDED.run_id,
+                algo_version = EXCLUDED.algo_version,
+                updated_at = now()
+            """,
+            params,
+        )
+    return len(ordered)
+
+
+def upsert_border_summary_metrics(
+    conn: psycopg.Connection[Any],
+    rows: list[BorderSummaryMetricRow],
+    *,
+    run_id: UUID,
+    algo_version: str,
+) -> int:
+    if not rows:
+        return 0
+    ordered = sorted(rows, key=lambda r: r.summary_key)
+    params = [
+        (
+            r.summary_key,
+            r.as_of_day_hkt,
+            Jsonb(r.payload),
+            run_id,
+            algo_version,
+        )
+        for r in ordered
+    ]
+    with conn.cursor() as cur:
+        cur.executemany(
+            """
+            INSERT INTO mart.border_summary_metric (
+                summary_key, as_of_day_hkt, payload, run_id, algo_version
+            ) VALUES (
+                %s, %s, %s, %s, %s
+            )
+            ON CONFLICT (summary_key) DO UPDATE SET
+                as_of_day_hkt = EXCLUDED.as_of_day_hkt,
+                payload = EXCLUDED.payload,
                 run_id = EXCLUDED.run_id,
                 algo_version = EXCLUDED.algo_version,
                 updated_at = now()

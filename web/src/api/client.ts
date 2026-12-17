@@ -1,5 +1,6 @@
 import type {
   AnomaliesResponse,
+  BorderInsightsResponse,
   DailySummaryResponse,
   EntitiesResponse,
   Grain,
@@ -182,4 +183,15 @@ export function fetchAnalyticsRuns(
 ): Promise<RunsResponse> {
   const params = new URLSearchParams({ limit: String(limit) });
   return getJson<RunsResponse>(`/api/v1/analytics/runs?${params.toString()}`, signal);
+}
+
+export function fetchBorderInsights(
+  days = 90,
+  signal?: AbortSignal,
+): Promise<BorderInsightsResponse> {
+  const params = new URLSearchParams({ days: String(days) });
+  return getJson<BorderInsightsResponse>(
+    `/api/v1/analytics/border-insights?${params.toString()}`,
+    signal,
+  );
 }

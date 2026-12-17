@@ -1,10 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  fetchBorderInsights,
   fetchEntities,
   fetchLatest,
   fetchObservations,
 } from '../api/client';
 import type {
+  BorderInsightsResponse,
   BorderRange,
   EntityInfo,
   ObservationItem,
@@ -12,7 +14,7 @@ import type {
 import { lookupControlPoint, type ControlPointMeta } from '../data/hkControlPoints';
 import type { BorderFlowCsvRow } from '../lib/csv';
 import { echarts, type ECOption } from '../lib/echarts';
-import { escapeHtml, formatHktDate, stationName } from '../lib/format';
+import { escapeHtml, formatHktDate, formatHktShort, stationName } from '../lib/format';
 
 interface BorderFlowViewProps {
   range: BorderRange;
@@ -166,12 +168,36 @@ export function BorderFlowView({
   const [seriesLoading, setSeriesLoading] = useState(false);
   const [seriesError, setSeriesError] = useState<string | null>(null);
 
+  const [insights, setInsights] = useState<BorderInsightsResponse | null>(null);
+  const [insightsLoading, setInsightsLoading] = useState(false);
+  const [insightsError, setInsightsError] = useState<string | null>(null);
+
   const chartContainerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<echarts.ECharts | null>(null);
 
   useEffect(() => {
     onLoadingChange(latestLoading || seriesLoading);
   }, [latestLoading, seriesLoading, onLoadingChange]);
+
+  // Load Python border_flow derived insights
+  useEffect(() => {
+    const ac = new AbortController();
+    setInsightsLoading(true);
+    setInsightsError(null);
+
+    fetchBorderInsights(90, ac.signal)
+      .then((res) => {
+        setInsights(res);
+        setInsightsLoading(false);
+      })
+      .catch((err: unknown) => {
+        if (ac.signal.aborted) return;
+        setInsightsLoading(false);
+        setInsightsError(err instanceof Error ? err.message : '口岸洞察加载失败');
+      });
+
+    return () => ac.abort();
+  }, [refreshTick]);
 
   // 1. Load latest day snapshots + control_point directory
   useEffect(() => {
@@ -1137,6 +1163,269 @@ export function BorderFlowView({
             </tbody>
           </table>
         </div>
+      </section>
+
+      {/* 4. Python Derived Border Insights (Pure HTML/Tailwind 3 Cards) */}
+      <section className="rounded-[10px] border border-[#E6E4DE] bg-white p-4 sm:p-5">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#EFECE6] pb-3">
+          <div>
+            <h2 className="text-sm font-semibold text-[#1D2022] sm:text-base">
+              口岸深度洞察（Python 衍生分析）
+            </h2>
+            <p className="mt-0.5 text-xs text-[#6E6D69]">
+              基于 mart.border_summary_metric 与 mart.border_daily_flow 的工作日节律、皇岗升级对照与天气跨领域联动
+            </p>
+          </div>
+          {insights?.latestRun && (
+            <span className="font-mono text-[11px] text-[#787774]">
+              {insights.latestRun.algoVersion} ·{' '}
+              {formatHktShort(insights.latestRun.finishedAt ?? insights.latestRun.startedAt)} HKT
+            </span>
+          )}
+        </div>
+
+        {insightsError && (
+          <div className="mt-3 rounded-md border border-[#F2C6C6] bg-[#FDEBEC] px-3 py-2 text-xs text-[#9F2F2D]">
+            口岸深度洞察加载失败：{insightsError}
+          </div>
+        )}
+
+        {insightsLoading && !insights ? (
+          <div className="mt-3 grid grid-cols-1 gap-3 lg:grid-cols-3">
+            {[0, 1, 2].map((i) => (
+              <div
+                key={i}
+                className="h-44 animate-pulse rounded-lg border border-[#EFECE6] bg-[#FAF9F6]"
+              />
+            ))}
+          </div>
+        ) : !insights || Object.keys(insights.summaries).length === 0 ? (
+          <div className="mt-3 flex flex-col items-center justify-center gap-2 rounded-md border border-dashed border-[#DFDDD6] bg-[#FAF9F6] px-4 py-7 text-center">
+            <p className="text-xs font-medium text-[#4B4A46]">
+              尚未检测到口岸衍生分析记录，可运行以下 Python 命令计算：
+            </p>
+            <code className="rounded bg-[#EFECE5] px-2.5 py-1 font-mono text-[11px] text-[#3B3A36]">
+              cd python &amp;&amp; uv run citypulse-analytics run --jobs border_flow
+            </code>
+          </div>
+        ) : (
+          <div className="mt-3 grid grid-cols-1 gap-3 lg:grid-cols-3">
+            {/* Card 1: Weekday vs Weekend Rhythm */}
+            {(() => {
+              const s = insights.summaries.weekday_vs_weekend_90d;
+              const wdAvg = s?.weekday?.avg_total ?? null;
+              const weAvg = s?.weekend?.avg_total ?? null;
+              const maxBar = Math.max(wdAvg ?? 0, weAvg ?? 0, 1);
+              const uplift = s?.weekend_uplift_pct ?? null;
+              return (
+                <div className="flex flex-col justify-between rounded-lg border border-[#E6E4DE] bg-[#FAF9F6] p-4">
+                  <div>
+                    <div className="flex items-center justify-between gap-2">
+                      <h3 className="text-xs font-semibold text-[#1D2022]">
+                        工作日 vs 周末节律（近 90 天）
+                      </h3>
+                      {uplift !== null && uplift !== undefined && (
+                        <span
+                          className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
+                            uplift >= 0
+                              ? 'border-[#CFE3D2] bg-[#EDF6EE] text-[#2E6937]'
+                              : 'border-[#F2C6C6] bg-[#FDEBEC] text-[#9F2F2D]'
+                          }`}
+                        >
+                          周末 {uplift >= 0 ? '+' : ''}
+                          {uplift.toFixed(1)}%
+                        </span>
+                      )}
+                    </div>
+                    <p className="mt-1 font-mono text-[11px] text-[#787774]">
+                      {s?.from_day ?? '—'} → {s?.to_day ?? '—'}
+                    </p>
+                  </div>
+
+                  <div className="mt-4 space-y-3 text-xs">
+                    <div>
+                      <div className="flex items-baseline justify-between">
+                        <span className="text-[#575652]">
+                          工作日日均（{s?.weekday?.days ?? 0} 天）
+                        </span>
+                        <span className="font-mono font-semibold text-[#1D2022]">
+                          {wdAvg !== null ? formatInt(wdAvg) : '—'}
+                        </span>
+                      </div>
+                      <div className="mt-1 h-2 overflow-hidden rounded-full bg-[#E8E5DC]">
+                        <div
+                          className="h-full rounded-full bg-[#4D6475]"
+                          style={{
+                            width: `${wdAvg ? Math.max(4, (wdAvg / maxBar) * 100) : 0}%`,
+                          }}
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <div className="flex items-baseline justify-between">
+                        <span className="text-[#575652]">
+                          周末日均（{s?.weekend?.days ?? 0} 天）
+                        </span>
+                        <span className="font-mono font-semibold text-[#1F5F8B]">
+                          {weAvg !== null ? formatInt(weAvg) : '—'}
+                        </span>
+                      </div>
+                      <div className="mt-1 h-2 overflow-hidden rounded-full bg-[#E8E5DC]">
+                        <div
+                          className="h-full rounded-full bg-[#1F5F8B]"
+                          style={{
+                            width: `${weAvg ? Math.max(4, (weAvg / maxBar) * 100) : 0}%`,
+                          }}
+                        />
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
+
+            {/* Card 2: Huanggang Upgrade Before/After */}
+            {(() => {
+              const s = insights.summaries.huanggang_upgrade;
+              const pct = s?.pct_change ?? null;
+              const hkPct = s?.hk_residents_pct_change ?? null;
+              const mlPct = s?.mainland_visitors_pct_change ?? null;
+              return (
+                <div className="flex flex-col justify-between rounded-lg border border-[#E6E4DE] bg-[#FAF9F6] p-4">
+                  <div>
+                    <div className="flex items-center justify-between gap-2">
+                      <h3 className="text-xs font-semibold text-[#1D2022]">
+                        皇岗口岸升级前后对比（2026-10-12）
+                      </h3>
+                      {pct !== null && pct !== undefined && (
+                        <span
+                          className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
+                            pct >= 0
+                              ? 'border-[#CFE3D2] bg-[#EDF6EE] text-[#2E6937]'
+                              : 'border-[#F2C6C6] bg-[#FDEBEC] text-[#9F2F2D]'
+                          }`}
+                        >
+                          {pct >= 0 ? '+' : ''}
+                          {pct.toFixed(1)}%
+                        </span>
+                      )}
+                    </div>
+                    <p className="mt-1 font-mono text-[11px] text-[#787774]">
+                      升级前 {s?.before?.days ?? 0} 天 vs 升级后 {s?.after?.days ?? 0} 天
+                    </p>
+                  </div>
+
+                  <div className="mt-3 space-y-2 text-xs">
+                    <div className="flex items-baseline justify-between rounded border border-[#EAE8E1] bg-white px-2.5 py-1.5">
+                      <span className="text-[#575652]">日均总客流</span>
+                      <span className="font-mono text-[#1D2022]">
+                        {s?.before?.avg_total != null ? formatInt(s.before.avg_total) : '—'} →{' '}
+                        <strong className="text-[#1F5F8B]">
+                          {s?.after?.avg_total != null ? formatInt(s.after.avg_total) : '—'}
+                        </strong>
+                      </span>
+                    </div>
+                    <div className="flex items-baseline justify-between rounded border border-[#EAE8E1] bg-white px-2.5 py-1.5">
+                      <span className="text-[#575652]">香港居民日均</span>
+                      <span className="font-mono text-[#1D2022]">
+                        {s?.before?.avg_hk_residents != null
+                          ? formatInt(s.before.avg_hk_residents)
+                          : '—'}{' '}
+                        → {s?.after?.avg_hk_residents != null ? formatInt(s.after.avg_hk_residents) : '—'}
+                        {hkPct != null && (
+                          <span className="ml-1 text-[10px] text-[#787774]">
+                            ({hkPct >= 0 ? '+' : ''}
+                            {hkPct.toFixed(1)}%)
+                          </span>
+                        )}
+                      </span>
+                    </div>
+                    <div className="flex items-baseline justify-between rounded border border-[#EAE8E1] bg-white px-2.5 py-1.5">
+                      <span className="text-[#575652]">内地访客日均</span>
+                      <span className="font-mono text-[#1D2022]">
+                        {s?.before?.avg_mainland_visitors != null
+                          ? formatInt(s.before.avg_mainland_visitors)
+                          : '—'}{' '}
+                        →{' '}
+                        {s?.after?.avg_mainland_visitors != null
+                          ? formatInt(s.after.avg_mainland_visitors)
+                          : '—'}
+                        {mlPct != null && (
+                          <span className="ml-1 text-[10px] text-[#787774]">
+                            ({mlPct >= 0 ? '+' : ''}
+                            {mlPct.toFixed(1)}%)
+                          </span>
+                        )}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
+
+            {/* Card 3: Cross-Domain Weather x Border Impact */}
+            {(() => {
+              const s = insights.summaries.weather_impact;
+              const overlap = s?.overlap_days ?? 0;
+              const adverseDays = s?.adverse_days ?? 0;
+              const deltaPct = s?.delta_pct ?? null;
+              return (
+                <div className="flex flex-col justify-between rounded-lg border border-[#E6E4DE] bg-[#FAF9F6] p-4">
+                  <div>
+                    <div className="flex items-center justify-between gap-2">
+                      <h3 className="text-xs font-semibold text-[#1D2022]">
+                        天气 × 口岸客流跨领域对照
+                      </h3>
+                      <span className="rounded border border-[#D7E3EC] bg-[#EEF4F8] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[#1F5F8B]">
+                        重叠 {overlap} 天
+                      </span>
+                    </div>
+                    <p className="mt-1 text-[11px] text-[#787774]">
+                      阈值：高温 ≥33°C / 强阵风 ≥63 km/h / 低能见度 ≤3 km
+                    </p>
+                  </div>
+
+                  <div className="mt-3 space-y-2 text-xs">
+                    <div className="flex items-baseline justify-between rounded border border-[#EAE8E1] bg-white px-2.5 py-1.5">
+                      <span className="text-[#575652]">
+                        正常天气全港日均（{s?.normal_days ?? 0} 天）
+                      </span>
+                      <span className="font-mono font-semibold text-[#1D2022]">
+                        {s?.normal_avg_total != null ? formatInt(s.normal_avg_total) : '—'}
+                      </span>
+                    </div>
+                    <div className="flex items-baseline justify-between rounded border border-[#EAE8E1] bg-white px-2.5 py-1.5">
+                      <span className="text-[#575652]">正常天气机场日均</span>
+                      <span className="font-mono font-semibold text-[#1F5F8B]">
+                        {s?.normal_avg_airport != null ? formatInt(s.normal_avg_airport) : '—'}
+                      </span>
+                    </div>
+
+                    {adverseDays > 0 ? (
+                      <div className="rounded border border-[#EADDB8] bg-[#FBF3DB] px-2.5 py-1.5 text-[11px] text-[#7E5400]">
+                        恶劣天气（{adverseDays} 天）全港日均{' '}
+                        <span className="font-mono font-semibold">
+                          {s?.adverse_avg_total != null ? formatInt(s.adverse_avg_total) : '—'}
+                        </span>
+                        {deltaPct != null && (
+                          <span className="ml-1 font-mono">
+                            ({deltaPct >= 0 ? '+' : ''}
+                            {deltaPct.toFixed(1)}%)
+                          </span>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="rounded border border-[#E5E3DD] bg-white px-2.5 py-1.5 text-[11px] text-[#6E6D69]">
+                        当前 {overlap} 天重叠观测均为正常天气（0 天恶劣天气），随每日采集将自动累积极端天气对照。
+                      </div>
+                    )}
+                  </div>
+                </div>
+              );
+            })()}
+          </div>
+        )}
       </section>
     </div>
   );

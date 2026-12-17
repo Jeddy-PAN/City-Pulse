@@ -32,6 +32,12 @@ interface MartQuery {
 
     List<AnalysisRunItem> queryRuns(int limit);
 
+    List<BorderDailyFlowItem> queryBorderDailyFlow(int days);
+
+    Map<String, Map<String, Object>> queryBorderSummaries();
+
+    Optional<AnalysisRunItem> findLatestBorderRun();
+
     record UhiItem(
             Instant ts,
             Grain grain,
@@ -88,5 +94,28 @@ interface MartQuery {
             Instant startedAt,
             Instant finishedAt,
             String errorMessage) {
+    }
+
+    record BorderDailyFlowItem(
+            LocalDate dayHkt,
+            String dayType,
+            int activePorts,
+            long arrivalTotal,
+            long departureTotal,
+            long netFlow,
+            long totalTraffic,
+            long hkResidentsTotal,
+            long mainlandVisitorsTotal,
+            long otherVisitorsTotal,
+            Double rolling7dTotal,
+            String topPortEntityId,
+            long topPortTotal,
+            Double weatherMeanTemp,
+            Double weatherMaxTemp,
+            Double weatherMaxGust,
+            Double weatherMinVisibility,
+            String weatherFlag,
+            UUID runId,
+            String algoVersion) {
     }
 }

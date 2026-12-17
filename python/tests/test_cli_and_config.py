@@ -13,8 +13,9 @@ def test_parse_window_and_jobs() -> None:
     with pytest.raises(ValueError):
         parse_window("2w")
 
-    assert parse_jobs("all") == ("daily_summary", "uhi", "anomaly")
+    assert parse_jobs("all") == ("daily_summary", "uhi", "anomaly", "border_flow")
     assert parse_jobs("uhi, anomaly") == ("uhi", "anomaly")
+    assert parse_jobs("border_flow") == ("border_flow",)
     with pytest.raises(ValueError):
         parse_jobs("unknown_job")
 

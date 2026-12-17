@@ -62,7 +62,11 @@ def detect_spatial_mad(
     """Detect spatial cross-section outliers per (metric_id, ts) using robust MAD z-score."""
     grouped: dict[tuple[str, datetime], list[ObservationRow]] = defaultdict(list)
     for obs in observations:
-        if math.isfinite(obs.value) and _in_window(obs.ts, window_from, window_to):
+        if (
+            obs.metric_id.startswith("weather.")
+            and math.isfinite(obs.value)
+            and _in_window(obs.ts, window_from, window_to)
+        ):
             grouped[(obs.metric_id, obs.ts)].append(obs)
 
     events: list[AnomalyRow] = []

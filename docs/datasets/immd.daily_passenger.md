@@ -3,7 +3,7 @@
 | 项目 | 内容 |
 |---|---|
 | dataset_id | `immd.daily_passenger` |
-| 状态 | **active（v1.1，P07-a 后端 + P07-b 前端看板已落地；P07-c 衍生分析待启动）** |
+| 状态 | **active（v1.2，P07-a 后端 + P07-b 前端看板 + P07-c Python 衍生与跨领域分析全链路落地）** |
 | 发布机构 | 入境事务处（hk-immd） |
 | CKAN 数据集 | `hk-immd-set5-statistics-daily-passenger-traffic` |
 | 数据字典 | https://www.immd.gov.hk/opendata/eng/transport/immigration_clearance/data_specification_for_statistics_on_daily_passenger_traffic.pdf |
@@ -78,23 +78,25 @@
    - 主键 `(metric_id, entity_id, ts, grain)`，同一口岸、同一 HKT 日、同一方向与客群唯一；
    - 单次全量文件约 6.4 万行 × 4 数值列 ≈ 25.6 万观测点，`CoreRepository.upsertObservations` 按每批 `5,000` 条分片批量 upsert，保证幂等且低内存占用。
 
-## 7. 衍生分析层规则（P07-c 规划，`python/` → `mart.*`）
+## 7. 衍生分析层规则（已落地 P07-c，`python/` → `mart.*`）
 
-- 后续在 P07-c 通过 Flyway `V8` 与 `python/src/citypulse_analytics/jobs/border_flow.py` 扩展：
-  - 全港日总入境 / 总出境 / 净流量与 7 日移动平均；
-  - 工作日 vs 周末/公众假期节律、各口岸客流份额排行与皇岗口岸（2026-10-12 升级前后）对比；
-  - 跨领域关联：极端天气/高温/强风日与全港/机场/陆路口岸出入境客流波动对照。
+- 已通过 Flyway `V8__mart_border.sql`（`mart.border_daily_flow` + `mart.border_summary_metric`）与 `python/src/citypulse_analytics/jobs/border_flow.py` 落地，并注册进 `ALL_JOBS`（默认随 `citypulse-analytics run` 执行）：
+  - **全港日汇总与 7 日滚动均值**：按 HKT 自然日聚合 16 口岸出入境、净流量、三类客群、最繁忙口岸及 7 日滚动均值；
+  - **工作日 vs 周末节律（`weekday_vs_weekend_90d`）**：近 90 天工作日与周末日均对比及周末溢价 `%`；
+  - **皇岗口岸升级前后对比（`huanggang_upgrade`）**：以 `2026-10-12` 为界，对比合并后 `control_point:Huanggang` 升级前 60 天 vs 升级后日均总客流及港人/内地访客增幅；
+  - **天气 × 客流跨领域关联（`weather_impact`）**：SQL 按 HKT 日聚合 `weather.temperature` / `weather.wind.gust` / `weather.visibility`，标注 `normal|hot|windy|low_vis|adverse|unknown`，对比正常与恶劣天气日全港与机场日均客流。
 
 ## 8. 服务层与应用层消费（Query API + `web/`）
 
-- **已复用只读 API（P07-a 零改代码）**：
+- **已复用与新增只读 API**：
   - `GET /api/v1/metrics`（自动返回新增 8 条 `border.passengers.*` 指标）
   - `GET /api/v1/entities?type=control_point`（返回 16 个归一化口岸）
   - `GET /api/v1/latest?metric=border.passengers.arrival.total&grain=DAY`（返回最近一天全港各口岸入境人次快照）
   - `GET /api/v1/observations?metric=border.passengers.arrival.total&grain=DAY&from=...&to=...`（返回任意历史区间日度序列）
-- **已落地前端看板（P07-b）**：
+  - `GET /api/v1/analytics/border-insights?days=90`（P07-c 新增，返回 `mart.border_daily_flow`、`mart.border_summary_metric` 与最新 `border_flow` 运行元数据）
+- **已落地前端看板（P07-b + P07-c）**：
   - 顶层双领域切换（`web/src/App.tsx` + `web/src/lib/urlState.ts`，`?domain=border&brange=<30d|90d|1y|all>[&cp=<entityId>]`），气象领域严格按 `datasetId === 'hko.regional_weather'` 隔离 6 指标；
-  - 独立看板 `web/src/components/BorderFlowView.tsx` + `web/src/data/hkControlPoints.ts`（16 口岸中英映射与通道徽章），提供 4 张 KPI 卡片、ECharts `LineChart` 出入境趋势与单口岸客群构成切换（`all` 按年分片拉取防 `limit=10000` 截断）、16 口岸排行占比表，以及 `web/src/lib/csv.ts` 的 `city-pulse_border_<brange>.csv` 导出。
+  - 独立看板 `web/src/components/BorderFlowView.tsx` + `web/src/data/hkControlPoints.ts`（16 口岸中英映射与通道徽章），提供 4 张 KPI 卡片、ECharts `LineChart` 出入境趋势与单口岸客群构成切换（`all` 按年分片拉取防 `limit=10000` 截断）、16 口岸排行占比表、底部 3 张「口岸深度洞察（Python 衍生分析）」纯 Tailwind 卡片，以及 `web/src/lib/csv.ts` 的 `city-pulse_border_<brange>.csv` 导出。
 
 ## 9. 覆盖范围与特殊情况
 
@@ -122,3 +124,4 @@
 | v0.3 | 2026-12-14 | RV02 #4.1：`revisions: none` 的依据按两种对比写明 |
 | v1.0 | 2026-12-17 | 按新 11 节全链路模板定稿：补齐 §5 声明式字段映射与 `split_by`/别名契约、§6 8 指标与 `DAY` 粒度落表模型、§7 P07-c 分析规划与 §8 API 消费说明 |
 | v1.1 | 2026-12-17 | 回写 P07-a 后端落地状态与 P07-b 前端双领域隔离及 `BorderFlowView` 看板实现 |
+| v1.2 | 2026-12-17 | 回写 P07-c Flyway `V8`、Python `border_flow` 跨领域分析、`/api/v1/analytics/border-insights` 与前端 3 张深度洞察卡片落地状态 |

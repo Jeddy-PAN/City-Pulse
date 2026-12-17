@@ -6,7 +6,7 @@
 | 日期 | 2026-12-17 |
 | 依据 | D00 v0.13、D04 v0.1、D05 v0.1、D08 v0.3、`docs/datasets/immd.daily_passenger.md` v1.0 |
 | 范围 | P07-a：后端全链路打通；P07-b：前端双领域隔离 +「口岸客流」看板；P07-c：Python `border_flow` 与跨领域（天气 × 客流）分析 |
-| 状态 | P07-a 已提交（`fb982d5`）；P07-b Review 通过待提交；P07-c 待启动 |
+| 状态 | P07 全系列（P07-a `fb982d5` + P07-b `ea1d664` + P07-c Review 通过待提交）完成收口 |
 
 ---
 
@@ -15,8 +15,8 @@
 | 子步骤 | 负责端 | 目标 | 状态 |
 |---|---|---|---|
 | **P07-a（后端打通）** | Gemini App（档案 v1.0 + YAML 配置）→ Antigravity（`process` 通用升级 + 单测/集成测试 + 实库全量抓取与 API 验收）→ Gemini App Review | 跑通 `immd.daily_passenger` 全量 2021～2026 数据至 `core.*` 与 `/api/v1/*`（64,350 行 → 257,392 观测点，110 tests 全绿） | ✅ 已提交（`fb982d5`） |
-| **P07-b（前端看板）** | Gemini App（Spec 定稿）→ Antigravity（前端双领域隔离 + `BorderFlowView` 实现与浏览器联调）→ Gemini App Review | 顶部领域切换（「气象监测」/「口岸客流」按 `datasetId` 隔离指标）+ 口岸出入境 KPI、趋势图、16 口岸排行、单口岸客群构成与 CSV 导出 | ✅ Review 通过，待提交 |
-| **P07-c（Python 分析）** | Gemini App（DDL + Spec）→ Antigravity（Flyway `V8` + Python `border_flow` + 跨领域分析 API & 洞察卡片）→ Gemini App Review | 工作日/周末节律、皇岗口岸升级前后对比、恶劣天气 × 口岸客流跨领域关联分析 | 待启动 |
+| **P07-b（前端看板）** | Gemini App（Spec 定稿）→ Antigravity（前端双领域隔离 + `BorderFlowView` 实现与浏览器联调）→ Gemini App Review | 顶部领域切换（「气象监测」/「口岸客流」按 `datasetId` 隔离指标）+ 口岸出入境 KPI、趋势图、16 口岸排行、单口岸客群构成与 CSV 导出 | ✅ 已提交（`ea1d664`） |
+| **P07-c（Python 分析）** | Gemini App（`V8` DDL + Spec）→ Antigravity（Python 领域隔离 + `border_flow` + 只读 API + 前端洞察卡片与实库验收）→ Gemini App Review | 工作日/周末节律、皇岗口岸升级前后对比、恶劣天气 × 口岸客流跨领域关联分析（14 pytest + 111 Java tests + 0 chunk 警告） | ✅ Review 通过，待提交 |
 
 ---
 
@@ -120,3 +120,55 @@
    - 控制台 `0` 报错，无非中止请求失败；
    - **气象监测领域**：指标栏严格只显示 6 个气象指标（无 `border.*` 混入），4 视图回归正常；
    - **口岸客流领域**：4 张 KPI 卡片、每日出入境趋势图（`30d`/`90d`/`1y`/`all` 均完整无截断）、16 口岸排行与占比条均正常渲染；点击任意口岸（如 `Lo Wu`、`Airport`、`Huanggang`）进入单口岸深挖并切换客群构成正常；直接刷新 `?domain=border&brange=90d&cp=...` 恢复状态；导出 `city-pulse_border_*.csv` 成功；移动端 `390x844` 零横向溢出。
+
+---
+
+## 4. P07-c 实施细则（Python `border_flow` + 跨领域天气 × 客流分析 + API & 洞察卡片）
+
+### 4.1 Flyway DDL（Gemini App 已落盘）
+- 已新建 `java/src/main/resources/db/migration/V8__mart_border.sql`：
+  - `mart.border_daily_flow`：1 行 / HKT 日，包含 `day_hkt`、`day_type`（`weekday`/`weekend`）、`active_ports`、`arrival_total`、`departure_total`、`net_flow`、`total_traffic`、三类客群合计、`rolling_7d_total`（7 日滚动均值）、`top_port_entity_id`/`top_port_total`，以及跨领域当日天气特征（`weather_mean_temp`、`weather_max_temp`、`weather_max_gust`、`weather_min_visibility`、`weather_flag` ∈ `normal|hot|windy|low_vis|adverse|unknown`），带 `run_id`、`algo_version`、`updated_at`。
+  - `mart.border_summary_metric`：按 `summary_key` 幂等 upsert 的专题洞察 JSONB 汇总表（`weekday_vs_weekend_90d`、`huanggang_upgrade`、`weather_impact`）。
+
+### 4.2 Python 分析层升级与 `border_flow` 任务（Antigravity 实施）
+严格遵守 D00 §6.4（Python 只读 `core.*`、只写 `mart.*`，严禁执行 DDL）：
+
+1. **既有天气任务领域隔离修复（`db.py` + `cli.py`）**：
+   - `max_observation_ts(conn, metric_prefix=None)` 与 `fetch_observations(conn, window_from, window_to, metric_prefix=None)` 支持按 `metric_id LIKE <prefix>%` 过滤；
+   - 既有天气 3 个 job（`daily_summary`、`uhi`、`anomaly`）严格仅读取 `metric_prefix="weather."`，且窗口锚点取 `max_observation_ts(conn, metric_prefix="weather.")`，防止 `border.passengers.*` 混入 `mart.station_daily_summary` 或 `mart.anomaly_event`。
+2. **新增 `border_flow` 任务（`python/src/citypulse_analytics/jobs/border_flow.py`）**：
+   - 注册到 `ALL_JOBS = ("daily_summary", "uhi", "anomaly", "border_flow")`，并新增可选参数 `--border-days`（默认 `365`，支持覆盖 90d 节律与皇岗 2026-10-12 升级前后窗口，不受天气 `--window 7d` 限制）；
+   - 数据拉取：
+     - 从 `core.observation` 拉取 `border.passengers.%`（`grain = 'DAY'`，最近 `border_days` 天，基于 `max_observation_ts(conn, metric_prefix="border.passengers.")`）；
+     - 通过单条 SQL 按 `(ts AT TIME ZONE 'Asia/Hong_Kong')::date` 直接聚合 `weather.temperature`（日均/最高）、`weather.gust`（最大阵风）、`weather.visibility`（最低能见度）日度特征（避免把海量 10 分钟原始行拉入 Python 内存）；
+   - **天气标签规则（`weather_flag`）**：
+     - 无天气重叠观测 → `unknown`；
+     - 命中条件：`hot`（`max_temp >= 33.0` °C）、`windy`（`max_gust >= 63.0` km/h）、`low_vis`（`min_visibility <= 3.0` km）；
+     - 命中 ≥2 项 → `adverse`，命中 1 项 → 对应标签，0 项 → `normal`；
+   - **3 条专题洞察（写入 `mart.border_summary_metric`）**：
+     - `weekday_vs_weekend_90d`：近 90 个有数据日的工作日 vs 周末样本天数、日均总客流、日均入境/出境/净流量与周末溢价百分比 `weekend_uplift_pct`；
+     - `huanggang_upgrade`：以 `2026-10-12` 为界，对比 `control_point:Huanggang` 升级前 60 天（`[2026-08-13, 2026-10-12)`）vs 升级后（`>= 2026-10-12`）的样本天数、日均总客流、香港居民日均、内地访客日均与增幅 `pct_change`；
+     - `weather_impact`：统计 `weather_flag != 'unknown'` 的重叠天数 `overlap_days`，按 `normal` vs 非正常天气（`hot|windy|low_vis|adverse`）分组计算全港与机场（`control_point:Airport`）日均总客流及 `by_flag` 明细（若无非正常天气重叠日，优雅返回 `adverse_days: 0` 与 `delta_pct: null`，不除零不报错）；
+   - 所有 upsert 均按主键排序幂等执行，并在 `mart.analysis_run.summary` 记录 `border_daily_written` 与 `border_summary_written`。
+3. **单测（`python/tests/test_border_flow.py`）**：
+   - 覆盖 HKT 工作日/周末判定、7 日滚动均值、皇岗 2026-10-12 升级前后切分、天气阈值分类（6 种 `weather_flag`）、无天气重叠日与无非正常天气日容错、以及天气 job 隔离 `border.*` 回归测试。
+
+### 4.3 Java 只读 API 扩展（Antigravity 实施）
+- 在 `hk.citypulse.query.internal`（`MartQuery` / `MartQueryRepository` / `AnalyticsController`）新增 1 个只读端点，不新增跨模块依赖：
+  - `GET /api/v1/analytics/border-insights?days=90`（`days` 缺省 `90`，上限 `2500`，非法 `<=0` 返回 `400`）：
+    - 返回 `days`、`count`、`daily`（最近 `days` 天按 `day_hkt ASC` 排序的 `mart.border_daily_flow` 列表）、`summaries`（`Map<String, Map<String, Object>>`，键为 `summary_key`）与 `latestRun`（最新含 `border_flow` 或 `all` 的 `AnalysisRunItem`，可为 `null`）；
+- 补充 `AnalyticsControllerTests` 单测与 Testcontainers 集成测试（校验 `V8__mart_border.sql` 迁移、`ModularityTests` 与新端点 200/400/空表行为）。
+
+### 4.4 前端「口岸深度洞察」卡片（Antigravity 实施）
+- 在 `web/src/api/types.ts` 与 `web/src/api/client.ts` 新增 `BorderInsightsResponse` 与 `fetchBorderInsights(days, signal)`；
+- 在 `web/src/components/BorderFlowView.tsx` 底部新增「口岸深度洞察（Python 衍生分析）」区块，**纯 HTML/Tailwind 3 张卡片（严禁引入新 ECharts 模块，维持 `echarts` chunk 458.17 kB 与 0 `>500 kB` 警告）**：
+  1. **工作日 vs 周末节律（近 90 天）**：工作日日均 vs 周末日均、周末溢价 `%` 与样本天数；
+  2. **皇岗口岸升级前后对比（2026-10-12）**：升级前 60 天 vs 升级后日均客流、变化幅度 `%` 及港人/内地访客结构变化；
+  3. **天气 × 口岸客流跨领域对照**：展示已重叠观测天数 `overlap_days`、正常天气 vs 高温/强风/低能见度日全港与机场日均客流（重叠日暂未命中恶劣天气时，清晰展示正常天气基准与「随每日采集自动累积对照」提示）；
+- 若 `mart` 尚无口岸分析记录，展示友好空态提示命令 `cd python && uv run citypulse-analytics run --jobs border_flow`；请求接入 `AbortController`，全量动态文本防 XSS。
+
+### 4.5 P07-c 验收标准（Definition of Done）
+1. `cd python && uv run pytest` 全绿（含新增 `test_border_flow.py`）；
+2. `cd java && ./mvnw verify` 全绿（含 `V8` 迁移、`ModularityTests` 与 `/api/v1/analytics/border-insights` 集成测试）；
+3. `cd web && npm run build` 0 errors 且 **0 `>500 kB` chunk 警告**；
+4. 实库端到端验收：执行 `cd python && uv run citypulse-analytics run --window 7d`（跑全部 4 个 job），核对 `mart.border_daily_flow`、`mart.border_summary_metric` 与 `GET /api/v1/analytics/border-insights` 返回真实数据，并在桌面 `1280x800` 与移动端 `390x844` 浏览器验证 3 张口岸洞察卡片渲染无报错、零横向溢出。

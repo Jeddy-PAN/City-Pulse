@@ -256,6 +256,63 @@ class AnalyticsControllerTests {
                 .andExpect(jsonPath("$.error").exists());
     }
 
+    @Test
+    void borderInsightsAppliesDaysDefaultsCapAndValidation() throws Exception {
+        AtomicInteger capturedDays = new AtomicInteger();
+        MartQuery stub = new StubMartQuery() {
+            @Override
+            public List<BorderDailyFlowItem> queryBorderDailyFlow(int days) {
+                capturedDays.set(days);
+                return List.of(new BorderDailyFlowItem(
+                        LocalDate.of(2026, 12, 16),
+                        "weekday",
+                        12,
+                        460100L,
+                        469811L,
+                        -9711L,
+                        929911L,
+                        600000L,
+                        250000L,
+                        79911L,
+                        915000.5,
+                        "control_point:Lo Wu",
+                        177863L,
+                        20.1,
+                        22.8,
+                        30.5,
+                        10.0,
+                        "normal",
+                        RUN_ID,
+                        "v1.0.0"));
+            }
+
+            @Override
+            public Map<String, Map<String, Object>> queryBorderSummaries() {
+                return Map.of("weekday_vs_weekend_90d", Map.of("weekend_uplift_pct", 18.5));
+            }
+        };
+
+        MockMvc mvc = buildMvc(stub);
+        mvc.perform(get("/api/v1/analytics/border-insights"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.days").value(90))
+                .andExpect(jsonPath("$.count").value(1))
+                .andExpect(jsonPath("$.daily[0].dayHkt").value("2026-12-16"))
+                .andExpect(jsonPath("$.daily[0].totalTraffic").value(929911))
+                .andExpect(jsonPath("$.summaries.weekday_vs_weekend_90d.weekend_uplift_pct").value(18.5))
+                .andExpect(jsonPath("$.latestRun").doesNotExist());
+        assertThat(capturedDays.get()).isEqualTo(90);
+
+        mvc.perform(get("/api/v1/analytics/border-insights").param("days", "9999"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.days").value(2500));
+        assertThat(capturedDays.get()).isEqualTo(2500);
+
+        mvc.perform(get("/api/v1/analytics/border-insights").param("days", "0"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").exists());
+    }
+
     private MockMvc buildMvc(MartQuery stub) {
         return MockMvcBuilders.standaloneSetup(
                 new AnalyticsController(stub, Clock.fixed(FIXED_NOW, ZoneOffset.UTC))).build();
@@ -303,6 +360,21 @@ class AnalyticsControllerTests {
         @Override
         public List<AnalysisRunItem> queryRuns(int limit) {
             return List.of();
+        }
+
+        @Override
+        public List<BorderDailyFlowItem> queryBorderDailyFlow(int days) {
+            return List.of();
+        }
+
+        @Override
+        public Map<String, Map<String, Object>> queryBorderSummaries() {
+            return Map.of();
+        }
+
+        @Override
+        public Optional<AnalysisRunItem> findLatestBorderRun() {
+            return Optional.empty();
         }
     }
 }

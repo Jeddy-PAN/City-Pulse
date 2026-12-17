@@ -29,7 +29,7 @@ def compute_daily_summaries(observations: list[ObservationRow]) -> list[DailySum
     """Aggregate observations by HKT calendar day, metric_id, and entity_id."""
     grouped: dict[tuple[date, str, str], list[float]] = defaultdict(list)
     for obs in observations:
-        if not math.isfinite(obs.value):
+        if not obs.metric_id.startswith("weather.") or not math.isfinite(obs.value):
             continue
         day_hkt = obs.ts.astimezone(HKT).date()
         grouped[(day_hkt, obs.metric_id, obs.entity_id)].append(obs.value)

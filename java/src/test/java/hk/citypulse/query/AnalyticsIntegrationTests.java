@@ -46,6 +46,8 @@ class AnalyticsIntegrationTests {
     @BeforeEach
     void setUp() {
         mvc = MockMvcBuilders.webAppContextSetup(wac).build();
+        jdbc.sql("delete from mart.border_summary_metric").update();
+        jdbc.sql("delete from mart.border_daily_flow").update();
         jdbc.sql("delete from mart.anomaly_event").update();
         jdbc.sql("delete from mart.urban_heat_island").update();
         jdbc.sql("delete from mart.station_daily_summary").update();
@@ -169,6 +171,53 @@ class AnalyticsIntegrationTests {
                 .andExpect(jsonPath("$.count").value(1))
                 .andExpect(jsonPath("$.items[0].status").value("succeeded"))
                 .andExpect(jsonPath("$.items[0].summary.observations_read").value(67640));
+
+        jdbc.sql("""
+                        insert into mart.border_daily_flow (
+                            day_hkt, day_type, active_ports,
+                            arrival_total, departure_total, net_flow, total_traffic,
+                            hk_residents_total, mainland_visitors_total, other_visitors_total,
+                            rolling_7d_total, top_port_entity_id, top_port_total,
+                            weather_mean_temp, weather_max_temp, weather_max_gust, weather_min_visibility,
+                            weather_flag, run_id, algo_version
+                        ) values
+                        (:d2, 'weekday', 12, 420000, 410000, 10000, 830000,
+                         550000, 200000, 80000, 830000.0, 'control_point:Lo Wu', 165000,
+                         null, null, null, null, 'unknown', :runId, 'v1'),
+                        (:d1, 'weekday', 12, 460100, 469811, -9711, 929911,
+                         600000, 250000, 79911, 879955.5, 'control_point:Lo Wu', 177863,
+                         19.8, 22.5, 29.0, 10.0, 'normal', :runId, 'v1')""")
+                .param("d1", d1)
+                .param("d2", d2)
+                .param("runId", runId)
+                .update();
+
+        jdbc.sql("""
+                        insert into mart.border_summary_metric (
+                            summary_key, as_of_day_hkt, payload, run_id, algo_version
+                        ) values (
+                            'weekday_vs_weekend_90d', :d1,
+                            cast('{"weekend_uplift_pct":18.4,"window_days":2}' as jsonb),
+                            :runId, 'v1'
+                        )""")
+                .param("d1", d1)
+                .param("runId", runId)
+                .update();
+
+        mvc.perform(get("/api/v1/analytics/border-insights").param("days", "90"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.days").value(90))
+                .andExpect(jsonPath("$.count").value(2))
+                .andExpect(jsonPath("$.daily[0].dayHkt").value("2026-12-15"))
+                .andExpect(jsonPath("$.daily[0].weatherFlag").value("unknown"))
+                .andExpect(jsonPath("$.daily[1].dayHkt").value("2026-12-16"))
+                .andExpect(jsonPath("$.daily[1].weatherFlag").value("normal"))
+                .andExpect(jsonPath("$.summaries.weekday_vs_weekend_90d.weekend_uplift_pct").value(18.4))
+                .andExpect(jsonPath("$.latestRun.runId").value(runId.toString()));
+
+        mvc.perform(get("/api/v1/analytics/border-insights").param("days", "0"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").exists());
     }
 
     private static OffsetDateTime utc(Instant instant) {

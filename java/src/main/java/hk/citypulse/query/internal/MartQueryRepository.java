@@ -193,18 +193,95 @@ class MartQueryRepository implements MartQuery {
                         order by started_at desc
                         limit :limit""")
                 .param("limit", limit)
-                .query((rs, rowNum) -> new AnalysisRunItem(
-                        rs.getObject("run_id", UUID.class),
-                        rs.getString("job_name"),
-                        rs.getString("algo_version"),
-                        readInstant(rs, "window_from"),
-                        readInstant(rs, "window_to"),
-                        rs.getString("status"),
-                        parseJsonMap(rs.getString("summary")),
-                        readInstant(rs, "started_at"),
-                        readInstant(rs, "finished_at"),
-                        rs.getString("error_message")))
+                .query((rs, rowNum) -> mapAnalysisRun(rs))
                 .list();
+    }
+
+    @Override
+    public List<BorderDailyFlowItem> queryBorderDailyFlow(int days) {
+        return jdbc.sql("""
+                        select day_hkt, day_type, active_ports,
+                               arrival_total, departure_total, net_flow, total_traffic,
+                               hk_residents_total, mainland_visitors_total, other_visitors_total,
+                               rolling_7d_total, top_port_entity_id, top_port_total,
+                               weather_mean_temp, weather_max_temp, weather_max_gust, weather_min_visibility,
+                               weather_flag, run_id, algo_version
+                        from (
+                            select day_hkt, day_type, active_ports,
+                                   arrival_total, departure_total, net_flow, total_traffic,
+                                   hk_residents_total, mainland_visitors_total, other_visitors_total,
+                                   rolling_7d_total, top_port_entity_id, top_port_total,
+                                   weather_mean_temp, weather_max_temp, weather_max_gust, weather_min_visibility,
+                                   weather_flag, run_id, algo_version
+                            from mart.border_daily_flow
+                            order by day_hkt desc
+                            limit :days
+                        ) recent
+                        order by day_hkt asc""")
+                .param("days", days)
+                .query((rs, rowNum) -> new BorderDailyFlowItem(
+                        rs.getObject("day_hkt", LocalDate.class),
+                        rs.getString("day_type"),
+                        rs.getInt("active_ports"),
+                        rs.getLong("arrival_total"),
+                        rs.getLong("departure_total"),
+                        rs.getLong("net_flow"),
+                        rs.getLong("total_traffic"),
+                        rs.getLong("hk_residents_total"),
+                        rs.getLong("mainland_visitors_total"),
+                        rs.getLong("other_visitors_total"),
+                        rs.getObject("rolling_7d_total", Double.class),
+                        rs.getString("top_port_entity_id"),
+                        rs.getLong("top_port_total"),
+                        rs.getObject("weather_mean_temp", Double.class),
+                        rs.getObject("weather_max_temp", Double.class),
+                        rs.getObject("weather_max_gust", Double.class),
+                        rs.getObject("weather_min_visibility", Double.class),
+                        rs.getString("weather_flag"),
+                        rs.getObject("run_id", UUID.class),
+                        rs.getString("algo_version")))
+                .list();
+    }
+
+    @Override
+    public Map<String, Map<String, Object>> queryBorderSummaries() {
+        Map<String, Map<String, Object>> result = new LinkedHashMap<>();
+        jdbc.sql("""
+                        select summary_key, payload
+                        from mart.border_summary_metric
+                        order by summary_key asc""")
+                .query(rs -> {
+                    result.put(rs.getString("summary_key"), parseJsonMap(rs.getString("payload")));
+                });
+        return result;
+    }
+
+    @Override
+    public Optional<AnalysisRunItem> findLatestBorderRun() {
+        return jdbc.sql("""
+                        select run_id, job_name, algo_version, window_from, window_to,
+                               status, summary, started_at, finished_at, error_message
+                        from mart.analysis_run
+                        where (job_name = 'all' or job_name like '%border_flow%')
+                          and status = 'succeeded'
+                        order by started_at desc
+                        limit 1""")
+                .query((rs, rowNum) -> mapAnalysisRun(rs))
+                .optional();
+    }
+
+    private AnalysisRunItem mapAnalysisRun(ResultSet rs) throws SQLException {
+        return new AnalysisRunItem(
+                rs.getObject("run_id", UUID.class),
+                rs.getString("job_name"),
+                rs.getString("algo_version"),
+                readInstant(rs, "window_from"),
+                readInstant(rs, "window_to"),
+                rs.getString("status"),
+                parseJsonMap(rs.getString("summary")),
+                readInstant(rs, "started_at"),
+                readInstant(rs, "finished_at"),
+                rs.getString("error_message"));
     }
 
     private Map<String, Object> parseJsonMap(String raw) {

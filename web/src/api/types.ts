@@ -144,3 +144,104 @@ export interface RunsResponse {
   count: number;
   items: AnalysisRunItem[];
 }
+
+export interface BorderDailyFlowItem {
+  dayHkt: string;
+  dayType: 'weekday' | 'weekend' | string;
+  activePorts: number;
+  arrivalTotal: number;
+  departureTotal: number;
+  netFlow: number;
+  totalTraffic: number;
+  hkResidentsTotal: number;
+  mainlandVisitorsTotal: number;
+  otherVisitorsTotal: number;
+  rolling7dTotal: number | null;
+  topPortEntityId: string;
+  topPortTotal: number;
+  weatherMeanTemp: number | null;
+  weatherMaxTemp: number | null;
+  weatherMaxGust: number | null;
+  weatherMinVisibility: number | null;
+  weatherFlag: 'normal' | 'hot' | 'windy' | 'low_vis' | 'adverse' | 'unknown' | string;
+  runId: string;
+  algoVersion: string;
+}
+
+export interface WeekdayWeekendSummary {
+  window_days?: number;
+  from_day?: string;
+  to_day?: string;
+  weekday?: {
+    days: number;
+    avg_total: number | null;
+    avg_arrival: number | null;
+    avg_departure: number | null;
+    avg_net_flow: number | null;
+  };
+  weekend?: {
+    days: number;
+    avg_total: number | null;
+    avg_arrival: number | null;
+    avg_departure: number | null;
+    avg_net_flow: number | null;
+  };
+  weekend_uplift_pct?: number | null;
+}
+
+export interface HuanggangUpgradeSummary {
+  entity_id?: string;
+  upgrade_date?: string;
+  before_start?: string;
+  after_end?: string | null;
+  before?: {
+    days: number;
+    avg_total: number | null;
+    avg_hk_residents: number | null;
+    avg_mainland_visitors: number | null;
+    avg_other_visitors: number | null;
+  };
+  after?: {
+    days: number;
+    avg_total: number | null;
+    avg_hk_residents: number | null;
+    avg_mainland_visitors: number | null;
+    avg_other_visitors: number | null;
+  };
+  pct_change?: number | null;
+  hk_residents_pct_change?: number | null;
+  mainland_visitors_pct_change?: number | null;
+}
+
+export interface WeatherImpactSummary {
+  overlap_days?: number;
+  normal_days?: number;
+  adverse_days?: number;
+  normal_avg_total?: number | null;
+  adverse_avg_total?: number | null;
+  delta_pct?: number | null;
+  normal_avg_airport?: number | null;
+  adverse_avg_airport?: number | null;
+  airport_delta_pct?: number | null;
+  by_flag?: Record<
+    string,
+    {
+      days: number;
+      avg_total: number | null;
+      avg_airport: number | null;
+    }
+  >;
+}
+
+export interface BorderInsightsResponse {
+  days: number;
+  count: number;
+  daily: BorderDailyFlowItem[];
+  summaries: {
+    weekday_vs_weekend_90d?: WeekdayWeekendSummary;
+    huanggang_upgrade?: HuanggangUpgradeSummary;
+    weather_impact?: WeatherImpactSummary;
+    [key: string]: unknown;
+  };
+  latestRun: AnalysisRunItem | null;
+}
