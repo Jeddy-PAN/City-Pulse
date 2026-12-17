@@ -56,11 +56,11 @@ flowchart LR
 
 > 可在本地运行后访问 `localhost:8088`（Docker 全栈）或 `localhost:5173`（开发模式），通过顶部主导航在「**气象监测**」与「**口岸客流**」两个领域间切换，所有筛选状态与 URL 实时同步（如 `?domain=border&brange=90d&cp=control_point%3ALo%20Wu`）。
 
-<!-- 截图就绪后可取消下方注释并放置图片至 docs/assets/
 ![气象监测与全港地图](docs/assets/weather-overview.png)
+
 ![城市热岛与异常洞察](docs/assets/weather-insights.png)
+
 ![口岸客流趋势与跨领域深度洞察](docs/assets/border-flow.png)
--->
 
 ## 快速启动
 
