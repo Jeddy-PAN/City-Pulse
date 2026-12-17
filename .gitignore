@@ -42,3 +42,7 @@ agents-output
 # ---- 本地 AI 跨端协作状态（不入库，AGENTS.md 正常入库）----
 docs/SYNC_STATE.md
 
+# ---- Frontend (web/) ----
+web/node_modules/
+web/dist/
+
