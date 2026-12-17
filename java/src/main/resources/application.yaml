@@ -43,3 +43,7 @@ citypulse:
     backend: local-fs
     local-fs:
       root: ${CITYPULSE_RAWSTORE_LOCAL_FS_ROOT:../data}
+  process:
+    enabled: true
+    # /admin/process 补跑接口没有鉴权，只在 local profile 打开
+    admin-api: false

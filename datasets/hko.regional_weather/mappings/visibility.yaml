@@ -1,0 +1,16 @@
+format: csv
+time:
+  column: "Date time"
+  pattern: "yyyyMMddHHmm"
+  timezone: "Asia/Hong_Kong"
+  grain: MIN_10
+entity:
+  type: weather_station
+  column: "Automatic Weather Station"
+missing_values: ["N/A", "-", ""]
+metrics:
+  - metric_id: weather.visibility
+    column: "10 minute mean visibility"
+    unit: "km"
+    description: "10-minute mean visibility"
+    strip_suffix: " km"

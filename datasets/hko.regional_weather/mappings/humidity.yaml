@@ -1,0 +1,15 @@
+format: csv
+time:
+  column: "Date time"
+  pattern: "yyyyMMddHHmm"
+  timezone: "Asia/Hong_Kong"
+  grain: MIN_10
+entity:
+  type: weather_station
+  column: "Automatic Weather Station"
+missing_values: ["N/A", "-", ""]
+metrics:
+  - metric_id: weather.humidity
+    column: "Relative Humidity(percent)"
+    unit: "%"
+    description: "Relative humidity"

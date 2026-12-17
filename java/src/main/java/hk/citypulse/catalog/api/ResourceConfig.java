@@ -1,5 +1,6 @@
 package hk.citypulse.catalog.api;
 
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
 
@@ -27,7 +28,8 @@ public record ResourceConfig(
         Duration expectedInterval,
         BackfillConfig backfill,
         List<Variant> variants,
-        Validators validators) {
+        Validators validators,
+        Path mappingFile) {
 
     public ResourceConfig {
         variants = List.copyOf(variants);

@@ -212,6 +212,17 @@ public final class CatalogConfigReader {
             problems.add(at + ": variants 里必须恰好有一个 primary（当前 " + primaries + " 个）");
         }
 
+        Path mappingFile = null;
+        String directMapping = text(r, "mapping");
+        if (directMapping != null) {
+            Path resolved = dir.resolve(directMapping).toAbsolutePath().normalize();
+            if (!Files.isRegularFile(resolved)) {
+                problems.add(at + ": 映射文件不存在 " + directMapping);
+            } else {
+                mappingFile = resolved;
+            }
+        }
+
         for (JsonNode sv : r.path("schema_versions").values()) {
             date(text(sv, "effective_from"), at, problems);
             String mapping = text(sv, "mapping");
@@ -234,7 +245,8 @@ public final class CatalogConfigReader {
                 Durations.parse(r.path("freshness").path("expected_interval").asString()),
                 backfill,
                 variants,
-                validators(r.path("validators"), classification.shape(), r.path("format").asString()));
+                validators(r.path("validators"), classification.shape(), r.path("format").asString()),
+                mappingFile);
     }
 
     /** 合并 validators 数组；snapshot 的 CSV 默认 min_records = 1（D02 §7）。 */

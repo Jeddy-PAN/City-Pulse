@@ -1,0 +1,23 @@
+format: csv
+time:
+  column: "Date time"
+  pattern: "yyyyMMddHHmm"
+  timezone: "Asia/Hong_Kong"
+  grain: MIN_10
+entity:
+  type: weather_station
+  column: "Automatic Weather Station"
+missing_values: ["N/A", "-", ""]
+metrics:
+  - metric_id: weather.wind.speed
+    column: "10-Minute Mean Speed(km/hour)"
+    unit: "km/h"
+    description: "10-minute mean wind speed"
+    attrs:
+      wind_direction: "10-Minute Mean Wind Direction(Compass points)"
+  - metric_id: weather.wind.gust
+    column: "10-Minute Maximum Gust(km/hour)"
+    unit: "km/h"
+    description: "10-minute maximum gust"
+    attrs:
+      wind_direction: "10-Minute Mean Wind Direction(Compass points)"

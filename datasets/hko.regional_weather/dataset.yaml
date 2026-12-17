@@ -23,6 +23,7 @@ resources:
     freshness: { expected_interval: 10m }
     backfill: { via: datagovhk_archive, earliest: 2020-06-30 }
     validators: [ { expect_content: csv } ]
+    mapping: mappings/temperature.yaml
   - id: hko.regional_weather.humidity
     ckan_id: hk-hko-rss-latest-one-minute-mean-rh
     data_dictionary_url: https://data.weather.gov.hk/weatherAPI/hko_data/regional-weather/HKO_open_data_humidity_Documentation.pdf
@@ -39,6 +40,7 @@ resources:
     # 存档起点是上限估计（weather-Q2 待确认）；更早的日期存档返回空列表，无害
     backfill: { via: datagovhk_archive, earliest: 2020-06-30 }
     validators: [ { expect_content: csv } ]
+    mapping: mappings/humidity.yaml
   - id: hko.regional_weather.wind
     ckan_id: hk-hko-rss-latest-ten-minute-wind-info
     data_dictionary_url: https://data.weather.gov.hk/weatherAPI/hko_data/regional-weather/HKO_open_data_10min_wind_Documentation.pdf
@@ -55,6 +57,7 @@ resources:
     # 存档起点是上限估计（weather-Q2 待确认）；更早的日期存档返回空列表，无害
     backfill: { via: datagovhk_archive, earliest: 2020-06-30 }
     validators: [ { expect_content: csv } ]
+    mapping: mappings/wind.yaml
   - id: hko.regional_weather.pressure
     ckan_id: hk-hko-rss-latest-one-minute-mean-sea-level-pressure
     data_dictionary_url: https://data.weather.gov.hk/weatherAPI/hko_data/regional-weather/HKO_open_data_pressure_Documentation.pdf
@@ -71,6 +74,7 @@ resources:
     # 存档起点是上限估计（weather-Q2 待确认）；更早的日期存档返回空列表，无害
     backfill: { via: datagovhk_archive, earliest: 2020-06-30 }
     validators: [ { expect_content: csv } ]
+    mapping: mappings/pressure.yaml
 
   - id: hko.regional_weather.visibility
     ckan_id: hk-hko-rss-regional-weather-latest-10-min-mean-visibility
@@ -87,3 +91,4 @@ resources:
     schedule: { every: 10m }
     freshness: { expected_interval: 10m }
     validators: [ { expect_content: csv } ]
+    mapping: mappings/visibility.yaml

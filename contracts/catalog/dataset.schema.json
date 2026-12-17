@@ -188,7 +188,8 @@
               "mapping": { "type": "string", "pattern": "^mappings/[a-z0-9_.-]+\\.yaml$" }
             }
           }
-        }
+        },
+        "mapping": { "type": "string", "pattern": "^mappings/[a-z0-9_.-]+\\.yaml$" }
       },
       "allOf": [
         {
