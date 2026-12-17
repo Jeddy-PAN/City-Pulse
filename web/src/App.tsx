@@ -9,6 +9,7 @@ import {
 } from './api/client';
 import type {
   AnalysisRunItem,
+  BorderRange,
   EntityInfo,
   LatestResponse,
   MetricInfo,
@@ -16,6 +17,7 @@ import type {
   UhiItem,
   WindowRange,
 } from './api/types';
+import { BorderFlowView } from './components/BorderFlowView';
 import { InsightsView } from './components/InsightsView';
 import { KpiGrid } from './components/KpiGrid';
 import { StationMapView } from './components/StationMapView';
@@ -23,14 +25,17 @@ import { StationPulseView } from './components/StationPulseView';
 import { StationRanking } from './components/StationRanking';
 import { WeatherChart } from './components/WeatherChart';
 import {
+  buildBorderFlowCsv,
   buildObservationsCsv,
   buildUhiCsv,
   downloadCsv,
   toCsvRows,
+  type BorderFlowCsvRow,
   type CsvExportRow,
 } from './lib/csv';
 import {
   computeWindowBounds,
+  formatHktDate,
   formatHktFull,
   getMetricMeta,
   MAX_SELECTED_STATIONS,
@@ -39,9 +44,15 @@ import {
   sortMetrics,
   stationName,
 } from './lib/format';
-import { parseUrlState, syncUrlState, type ViewMode } from './lib/urlState';
+import {
+  parseUrlState,
+  syncUrlState,
+  type DomainMode,
+  type ViewMode,
+} from './lib/urlState';
 
 const WINDOWS: WindowRange[] = ['24h', '3d', '7d'];
+const BORDER_WINDOWS: BorderRange[] = ['30d', '90d', '1y', 'all'];
 
 function resolveStationId(
   token: string | null,
@@ -60,8 +71,17 @@ export function App() {
   const pendingUrlStationsRef = useRef<string[]>(initialUrl.stations);
   const pendingUrlStationRef = useRef<string | null>(initialUrl.station);
 
+  const [domain, setDomain] = useState<DomainMode>(initialUrl.domain);
   const [view, setView] = useState<ViewMode>(initialUrl.view);
   const [range, setRange] = useState<WindowRange>(initialUrl.window);
+  const [borderRange, setBorderRange] = useState<BorderRange>(initialUrl.brange);
+  const [selectedCp, setSelectedCp] = useState<string | null>(initialUrl.cp);
+  const [borderLatestTs, setBorderLatestTs] = useState<string | null>(null);
+  const [borderCsvPayload, setBorderCsvPayload] = useState<{
+    rows: BorderFlowCsvRow[];
+    includeDemographics: boolean;
+  }>({ rows: [], includeDemographics: false });
+  const [borderLoading, setBorderLoading] = useState(false);
   const [refreshTick, setRefreshTick] = useState(0);
 
   const [metrics, setMetrics] = useState<MetricInfo[]>([]);
@@ -94,12 +114,15 @@ export function App() {
   const [runs, setRuns] = useState<AnalysisRunItem[]>([]);
   const [runsLoading, setRunsLoading] = useState(false);
 
-  // Load metric catalog
+  // Load metric catalog (strictly isolate weather metrics by datasetId)
   useEffect(() => {
     const ac = new AbortController();
     fetchMetrics(ac.signal)
       .then((res) => {
-        const sorted = sortMetrics(res.items);
+        const weatherOnly = res.items.filter(
+          (m) => m.datasetId === 'hko.regional_weather',
+        );
+        const sorted = sortMetrics(weatherOnly);
         setMetrics(sorted);
         setMetricsError(null);
         const urlMetric = pendingUrlMetricRef.current;
@@ -122,6 +145,7 @@ export function App() {
 
   // Load weather station directory
   useEffect(() => {
+    if (domain !== 'weather') return;
     const ac = new AbortController();
     setEntitiesLoading(true);
     fetchEntities('weather_station', ac.signal)
@@ -149,7 +173,7 @@ export function App() {
         setMetricsError((prev) => prev ?? (err instanceof Error ? err.message : '监测站列表加载失败'));
       });
     return () => ac.abort();
-  }, [refreshTick]);
+  }, [domain, refreshTick]);
 
   const metricMap = useMemo(
     () => new Map(metrics.map((m) => [m.metricId, m])),
@@ -165,9 +189,9 @@ export function App() {
     [currentMetric, selectedMetricId],
   );
 
-  // Load latest snapshot (also supplies latestTs anchor for both views)
+  // Load latest snapshot (also supplies latestTs anchor for weather views)
   useEffect(() => {
-    if (!selectedMetricId) return;
+    if (domain !== 'weather' || !selectedMetricId) return;
     const ac = new AbortController();
     setLatestLoading(true);
     setLatestError(null);
@@ -210,7 +234,7 @@ export function App() {
       });
 
     return () => ac.abort();
-  }, [selectedMetricId, currentMetric?.grain, refreshTick]);
+  }, [domain, selectedMetricId, currentMetric?.grain, refreshTick]);
 
   const windowBounds = useMemo(() => {
     if (!latest?.latestTs) return null;
@@ -219,7 +243,7 @@ export function App() {
 
   // Overview mode: load selected stations time series
   useEffect(() => {
-    if (view !== 'overview') return;
+    if (domain !== 'weather' || view !== 'overview') return;
     if (!selectedMetricId || !windowBounds || selectedEntities.length === 0) {
       setObservations([]);
       setObsLoading(false);
@@ -252,11 +276,11 @@ export function App() {
       });
 
     return () => ac.abort();
-  }, [view, selectedMetricId, currentMetric?.grain, windowBounds, selectedEntities, refreshTick]);
+  }, [domain, view, selectedMetricId, currentMetric?.grain, windowBounds, selectedEntities, refreshTick]);
 
   // Station mode: parallel fetch all 6 metrics for the selected station
   useEffect(() => {
-    if (view !== 'station') return;
+    if (domain !== 'weather' || view !== 'station') return;
     if (!selectedStationId || !windowBounds) {
       setStationSeries({});
       setStationLoading(false);
@@ -299,11 +323,11 @@ export function App() {
       });
 
     return () => ac.abort();
-  }, [view, selectedStationId, windowBounds, metrics, metricMap, refreshTick]);
+  }, [domain, view, selectedStationId, windowBounds, metrics, metricMap, refreshTick]);
 
   // Insights mode: load UHI series and recent Python analytics runs
   useEffect(() => {
-    if (view !== 'insights') return;
+    if (domain !== 'weather' || view !== 'insights') return;
     const ac = new AbortController();
 
     setRunsLoading(true);
@@ -318,10 +342,10 @@ export function App() {
       });
 
     return () => ac.abort();
-  }, [view, refreshTick]);
+  }, [domain, view, refreshTick]);
 
   useEffect(() => {
-    if (view !== 'insights') return;
+    if (domain !== 'weather' || view !== 'insights') return;
     if (range !== '7d' && latestLoading) return;
     const ac = new AbortController();
     setUhiLoading(true);
@@ -346,47 +370,83 @@ export function App() {
       });
 
     return () => ac.abort();
-  }, [view, range, windowBounds, latestLoading, refreshTick]);
+  }, [domain, view, range, windowBounds, latestLoading, refreshTick]);
 
   // Sync URL query parameters once active selections are initialized
   useEffect(() => {
-    if (view === 'overview') {
-      if (!selectedMetricId || latest === null) return;
+    if (domain === 'border') {
       syncUrlState({
-        view,
-        metric: selectedMetricId,
-        window: range,
-        stations: selectedEntities.map(stationName),
-        station: selectedStationId || null,
-      });
-    } else if (view === 'map') {
-      if (!selectedMetricId) return;
-      syncUrlState({
-        view,
-        metric: selectedMetricId,
-        window: range,
-        stations: selectedEntities.map(stationName),
-        station: selectedStationId || null,
-      });
-    } else if (view === 'insights') {
-      syncUrlState({
+        domain,
         view,
         metric: selectedMetricId || null,
         window: range,
         stations: selectedEntities.map(stationName),
         station: selectedStationId || null,
+        brange: borderRange,
+        cp: selectedCp,
+      });
+      return;
+    }
+
+    if (view === 'overview') {
+      if (!selectedMetricId || latest === null) return;
+      syncUrlState({
+        domain,
+        view,
+        metric: selectedMetricId,
+        window: range,
+        stations: selectedEntities.map(stationName),
+        station: selectedStationId || null,
+        brange: borderRange,
+        cp: selectedCp,
+      });
+    } else if (view === 'map') {
+      if (!selectedMetricId) return;
+      syncUrlState({
+        domain,
+        view,
+        metric: selectedMetricId,
+        window: range,
+        stations: selectedEntities.map(stationName),
+        station: selectedStationId || null,
+        brange: borderRange,
+        cp: selectedCp,
+      });
+    } else if (view === 'insights') {
+      syncUrlState({
+        domain,
+        view,
+        metric: selectedMetricId || null,
+        window: range,
+        stations: selectedEntities.map(stationName),
+        station: selectedStationId || null,
+        brange: borderRange,
+        cp: selectedCp,
       });
     } else {
       if (!selectedStationId) return;
       syncUrlState({
+        domain,
         view,
         metric: selectedMetricId || null,
         window: range,
         stations: selectedEntities.map(stationName),
         station: selectedStationId,
+        brange: borderRange,
+        cp: selectedCp,
       });
     }
-  }, [view, selectedMetricId, range, selectedEntities, selectedStationId, latest]);
+  }, [
+    domain,
+    view,
+    selectedMetricId,
+    range,
+    selectedEntities,
+    selectedStationId,
+    latest,
+    borderRange,
+    selectedCp,
+  ]);
 
   const handleToggleStation = useCallback((entityId: string) => {
     setSelectionHint(null);
@@ -439,7 +499,7 @@ export function App() {
   }, []);
 
   const exportRows = useMemo<CsvExportRow[]>(() => {
-    if (view === 'insights') return [];
+    if (domain === 'border' || view === 'insights') return [];
     if (view === 'overview') {
       return toCsvRows(selectedMetricId, meta.unitLabel, observations);
     }
@@ -456,11 +516,25 @@ export function App() {
     }
     rows.sort((a, b) => a.ts.localeCompare(b.ts) || a.metricId.localeCompare(b.metricId));
     return rows;
-  }, [view, selectedMetricId, meta.unitLabel, observations, latest?.items, metrics, stationSeries, metricMap]);
+  }, [domain, view, selectedMetricId, meta.unitLabel, observations, latest?.items, metrics, stationSeries, metricMap]);
 
-  const exportCount = view === 'insights' ? uhiItems.length : exportRows.length;
+  const exportCount =
+    domain === 'border'
+      ? borderCsvPayload.rows.length
+      : view === 'insights'
+        ? uhiItems.length
+        : exportRows.length;
 
   const handleExportCsv = useCallback(() => {
+    if (domain === 'border') {
+      if (borderCsvPayload.rows.length === 0) return;
+      const csv = buildBorderFlowCsv(
+        borderCsvPayload.rows,
+        borderCsvPayload.includeDemographics,
+      );
+      downloadCsv(`city-pulse_border_${borderRange}.csv`, csv);
+      return;
+    }
     if (view === 'insights') {
       if (uhiItems.length === 0) return;
       const csv = buildUhiCsv(uhiItems);
@@ -471,17 +545,19 @@ export function App() {
     const csv = buildObservationsCsv(exportRows);
     const filename = `city-pulse_${view}_${range}.csv`;
     downloadCsv(filename, csv);
-  }, [exportRows, uhiItems, view, range]);
+  }, [domain, borderCsvPayload, borderRange, exportRows, uhiItems, view, range]);
 
   const isBusy =
-    latestLoading ||
-    (view === 'overview'
-      ? obsLoading
-      : view === 'station'
-        ? stationLoading
-        : view === 'insights'
-          ? uhiLoading
-          : false);
+    domain === 'border'
+      ? borderLoading
+      : latestLoading ||
+        (view === 'overview'
+          ? obsLoading
+          : view === 'station'
+            ? stationLoading
+            : view === 'insights'
+              ? uhiLoading
+              : false);
 
   return (
     <div className="min-h-screen bg-[#FBFBFA] text-[#1D2022]">
@@ -495,77 +571,117 @@ export function App() {
                   City Pulse
                 </h1>
                 <span className="text-xs font-medium text-[#6E6D69] sm:text-sm">
-                  香港城市脉搏 · 实时气象监测
+                  {domain === 'border' ? '香港城市脉搏 · 口岸出入境客流' : '香港城市脉搏 · 实时气象监测'}
                 </span>
               </div>
 
-              {/* View Mode Switcher */}
+              {/* Primary Domain Switcher */}
               <div
-                className="inline-flex rounded-md border border-[#E2E0DA] bg-white p-0.5"
+                className="inline-flex rounded-md border border-[#D4D2CA] bg-[#F1EFEA] p-0.5"
                 role="tablist"
-                aria-label="看板视图"
+                aria-label="数据领域"
               >
                 <button
                   type="button"
                   role="tab"
-                  aria-selected={view === 'overview'}
-                  onClick={() => setView('overview')}
-                  className={`rounded px-2.5 py-1 text-xs font-medium transition-colors ${
-                    view === 'overview'
-                      ? 'bg-[#1D2022] text-white'
-                      : 'text-[#575652] hover:bg-[#F5F4F0]'
+                  aria-selected={domain === 'weather'}
+                  onClick={() => setDomain('weather')}
+                  className={`rounded px-2.5 py-1 text-xs font-semibold transition-colors ${
+                    domain === 'weather'
+                      ? 'bg-[#1F5F8B] text-white'
+                      : 'text-[#4B4A46] hover:bg-white/70'
                   }`}
                 >
-                  全港对比
+                  气象监测
                 </button>
                 <button
                   type="button"
                   role="tab"
-                  aria-selected={view === 'map'}
-                  onClick={() => setView('map')}
-                  className={`rounded px-2.5 py-1 text-xs font-medium transition-colors ${
-                    view === 'map'
-                      ? 'bg-[#1D2022] text-white'
-                      : 'text-[#575652] hover:bg-[#F5F4F0]'
+                  aria-selected={domain === 'border'}
+                  onClick={() => setDomain('border')}
+                  className={`rounded px-2.5 py-1 text-xs font-semibold transition-colors ${
+                    domain === 'border'
+                      ? 'bg-[#1F5F8B] text-white'
+                      : 'text-[#4B4A46] hover:bg-white/70'
                   }`}
                 >
-                  全港地图
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={view === 'station'}
-                  onClick={() => setView('station')}
-                  className={`rounded px-2.5 py-1 text-xs font-medium transition-colors ${
-                    view === 'station'
-                      ? 'bg-[#1D2022] text-white'
-                      : 'text-[#575652] hover:bg-[#F5F4F0]'
-                  }`}
-                >
-                  单站脉搏
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={view === 'insights'}
-                  onClick={() => setView('insights')}
-                  className={`rounded px-2.5 py-1 text-xs font-medium transition-colors ${
-                    view === 'insights'
-                      ? 'bg-[#1D2022] text-white'
-                      : 'text-[#575652] hover:bg-[#F5F4F0]'
-                  }`}
-                >
-                  城市洞察
+                  口岸客流
                 </button>
               </div>
+
+              {/* View Mode Switcher (Weather Domain) */}
+              {domain === 'weather' && (
+                <div
+                  className="inline-flex rounded-md border border-[#E2E0DA] bg-white p-0.5"
+                  role="tablist"
+                  aria-label="看板视图"
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={view === 'overview'}
+                    onClick={() => setView('overview')}
+                    className={`rounded px-2.5 py-1 text-xs font-medium transition-colors ${
+                      view === 'overview'
+                        ? 'bg-[#1D2022] text-white'
+                        : 'text-[#575652] hover:bg-[#F5F4F0]'
+                    }`}
+                  >
+                    全港对比
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={view === 'map'}
+                    onClick={() => setView('map')}
+                    className={`rounded px-2.5 py-1 text-xs font-medium transition-colors ${
+                      view === 'map'
+                        ? 'bg-[#1D2022] text-white'
+                        : 'text-[#575652] hover:bg-[#F5F4F0]'
+                    }`}
+                  >
+                    全港地图
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={view === 'station'}
+                    onClick={() => setView('station')}
+                    className={`rounded px-2.5 py-1 text-xs font-medium transition-colors ${
+                      view === 'station'
+                        ? 'bg-[#1D2022] text-white'
+                        : 'text-[#575652] hover:bg-[#F5F4F0]'
+                    }`}
+                  >
+                    单站脉搏
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={view === 'insights'}
+                    onClick={() => setView('insights')}
+                    className={`rounded px-2.5 py-1 text-xs font-medium transition-colors ${
+                      view === 'insights'
+                        ? 'bg-[#1D2022] text-white'
+                        : 'text-[#575652] hover:bg-[#F5F4F0]'
+                    }`}
+                  >
+                    城市洞察
+                  </button>
+                </div>
+              )}
             </div>
 
             <div className="flex flex-wrap items-center gap-2 text-xs">
               <div className="inline-flex items-center gap-2 rounded-md border border-[#E8E7E3] bg-white px-3 py-1.5 text-[#575652]">
                 <span className="h-1.5 w-1.5 rounded-full bg-[#346538]" />
-                <span>最新观测</span>
+                <span>{domain === 'border' ? '最新统计' : '最新观测'}</span>
                 <span className="font-mono font-medium text-[#1D2022]">
-                  {formatHktFull(latest?.latestTs)}
+                  {domain === 'border'
+                    ? borderLatestTs
+                      ? `${formatHktDate(borderLatestTs)} HKT`
+                      : '—'
+                    : formatHktFull(latest?.latestTs)}
                 </span>
               </div>
 
@@ -608,9 +724,13 @@ export function App() {
             </div>
           </div>
 
-          {/* Sub-Controls: Metric Tabs (overview & map) + Shared Time Window */}
+          {/* Sub-Controls: Metric Tabs / Subtitle + Shared Time Window */}
           <div className="mt-3.5 flex flex-wrap items-center justify-between gap-3">
-            {view === 'overview' || view === 'map' ? (
+            {domain === 'border' ? (
+              <p className="text-xs text-[#6E6D69]">
+                全港 16 个出入境管制站日度客流（入/出境总人次、净流量与客群构成 · 2021-01 至今）
+              </p>
+            ) : view === 'overview' || view === 'map' ? (
               <div className="flex flex-wrap items-center gap-1.5" role="tablist" aria-label="气象指标">
                 {metrics.map((m) => {
                   const mMeta = getMetricMeta(m);
@@ -650,36 +770,62 @@ export function App() {
               </p>
             )}
 
-            <div
-              className="inline-flex rounded-md border border-[#E5E3DD] bg-white p-0.5"
-              role="group"
-              aria-label="时间窗口"
-            >
-              {WINDOWS.map((w) => {
-                const active = w === range;
-                return (
-                  <button
-                    key={w}
-                    type="button"
-                    onClick={() => setRange(w)}
-                    className={`rounded px-2.5 py-1 font-mono text-xs font-medium transition-colors ${
-                      active
-                        ? 'bg-[#1D2022] text-white'
-                        : 'text-[#575652] hover:bg-[#F5F4F0]'
-                    }`}
-                  >
-                    {w}
-                  </button>
-                );
-              })}
-            </div>
+            {domain === 'border' ? (
+              <div
+                className="inline-flex rounded-md border border-[#E5E3DD] bg-white p-0.5"
+                role="group"
+                aria-label="口岸时间窗口"
+              >
+                {BORDER_WINDOWS.map((w) => {
+                  const active = w === borderRange;
+                  return (
+                    <button
+                      key={w}
+                      type="button"
+                      onClick={() => setBorderRange(w)}
+                      className={`rounded px-2.5 py-1 font-mono text-xs font-medium transition-colors ${
+                        active
+                          ? 'bg-[#1D2022] text-white'
+                          : 'text-[#575652] hover:bg-[#F5F4F0]'
+                      }`}
+                    >
+                      {w}
+                    </button>
+                  );
+                })}
+              </div>
+            ) : (
+              <div
+                className="inline-flex rounded-md border border-[#E5E3DD] bg-white p-0.5"
+                role="group"
+                aria-label="时间窗口"
+              >
+                {WINDOWS.map((w) => {
+                  const active = w === range;
+                  return (
+                    <button
+                      key={w}
+                      type="button"
+                      onClick={() => setRange(w)}
+                      className={`rounded px-2.5 py-1 font-mono text-xs font-medium transition-colors ${
+                        active
+                          ? 'bg-[#1D2022] text-white'
+                          : 'text-[#575652] hover:bg-[#F5F4F0]'
+                      }`}
+                    >
+                      {w}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
         </div>
       </header>
 
       {/* Main Content */}
       <main className="mx-auto max-w-7xl space-y-4 px-4 py-5 sm:px-6 lg:px-8">
-        {(metricsError || latestError) && (
+        {domain === 'weather' && (metricsError || latestError) && (
           <div className="flex items-center justify-between gap-3 rounded-[10px] border border-[#F2C6C6] bg-[#FDEBEC] px-4 py-3 text-xs text-[#9F2F2D]">
             <span>数据请求异常：{metricsError || latestError}</span>
             <button
@@ -692,7 +838,17 @@ export function App() {
           </div>
         )}
 
-        {view === 'overview' ? (
+        {domain === 'border' ? (
+          <BorderFlowView
+            range={borderRange}
+            selectedCp={selectedCp}
+            onSelectCp={setSelectedCp}
+            refreshTick={refreshTick}
+            onLatestDayChange={setBorderLatestTs}
+            onCsvDataChange={setBorderCsvPayload}
+            onLoadingChange={setBorderLoading}
+          />
+        ) : view === 'overview' ? (
           <>
             {selectionHint && (
               <div className="rounded-[10px] border border-[#EADDB8] bg-[#FBF3DB] px-4 py-2 text-xs text-[#956400]">
@@ -789,7 +945,9 @@ export function App() {
       <footer className="mx-auto max-w-7xl border-t border-[#ECEAE4] px-4 py-5 text-xs text-[#787774] sm:px-6 lg:px-8">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <p>
-            Data Source: DATA.GOV.HK &amp; Hong Kong Observatory (HKO) · Regional Weather (10-min observations)
+            {domain === 'border'
+              ? 'Data Source: DATA.GOV.HK & Immigration Department (ImmD) · Statistics on Daily Passenger Traffic (Daily)'
+              : 'Data Source: DATA.GOV.HK & Hong Kong Observatory (HKO) · Regional Weather (10-min observations)'}
           </p>
           <p className="font-mono text-[11px]">
             City Pulse · Asia/Hong_Kong (UTC+8)

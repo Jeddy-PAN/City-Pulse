@@ -54,6 +54,7 @@ export interface ObservationsResponse {
 }
 
 export type WindowRange = '24h' | '3d' | '7d';
+export type BorderRange = '30d' | '90d' | '1y' | 'all';
 
 export interface UhiItem {
   ts: string;

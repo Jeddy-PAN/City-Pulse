@@ -5,8 +5,8 @@
 | 文档编号 | P07 |
 | 日期 | 2026-12-17 |
 | 依据 | D00 v0.13、D04 v0.1、D05 v0.1、D08 v0.3、`docs/datasets/immd.daily_passenger.md` v1.0 |
-| 范围 | P07-a：配置落盘 + `process` 通用映射能力升级 + 实库跑通 `/api/v1/*`；P07-b：Python 口岸/跨领域分析 + 前端「口岸客流」领域视角 |
-| 状态 | P07-a 实库验收与静态 Review 通过，待提交；P07-b 规划就绪 |
+| 范围 | P07-a：后端全链路打通；P07-b：前端双领域隔离 +「口岸客流」看板；P07-c：Python `border_flow` 与跨领域（天气 × 客流）分析 |
+| 状态 | P07-a 已提交（`fb982d5`）；P07-b Review 通过待提交；P07-c 待启动 |
 
 ---
 
@@ -14,8 +14,9 @@
 
 | 子步骤 | 负责端 | 目标 | 状态 |
 |---|---|---|---|
-| **P07-a（后端打通）** | Gemini App（档案 v1.0 + YAML 配置）→ Antigravity（`process` 通用升级 + 单测/集成测试 + 实库全量抓取与 API 验收）→ Gemini App Review | 跑通 `immd.daily_passenger` 全量 2021～2026 数据至 `core.*` 与 `/api/v1/*`（64,350 行 → 257,392 观测点，110 tests 全绿） | ✅ Review 通过，待提交 |
-| **P07-b（分析 + 前端）** | Gemini App（Spec 设计）→ Antigravity（前端领域隔离 +「口岸客流」视角 + Python `border_flow`）→ Gemini App Review | 顶部领域切换（「气象监测」/「口岸客流」隔离指标）、口岸客流趋势/排行/客群构成与跨领域（天气 × 客流）分析 | 待确认启动 |
+| **P07-a（后端打通）** | Gemini App（档案 v1.0 + YAML 配置）→ Antigravity（`process` 通用升级 + 单测/集成测试 + 实库全量抓取与 API 验收）→ Gemini App Review | 跑通 `immd.daily_passenger` 全量 2021～2026 数据至 `core.*` 与 `/api/v1/*`（64,350 行 → 257,392 观测点，110 tests 全绿） | ✅ 已提交（`fb982d5`） |
+| **P07-b（前端看板）** | Gemini App（Spec 定稿）→ Antigravity（前端双领域隔离 + `BorderFlowView` 实现与浏览器联调）→ Gemini App Review | 顶部领域切换（「气象监测」/「口岸客流」按 `datasetId` 隔离指标）+ 口岸出入境 KPI、趋势图、16 口岸排行、单口岸客群构成与 CSV 导出 | ✅ Review 通过，待提交 |
+| **P07-c（Python 分析）** | Gemini App（DDL + Spec）→ Antigravity（Flyway `V8` + Python `border_flow` + 跨领域分析 API & 洞察卡片）→ Gemini App Review | 工作日/周末节律、皇岗口岸升级前后对比、恶劣天气 × 口岸客流跨领域关联分析 | 待启动 |
 
 ---
 
@@ -74,3 +75,48 @@
 1. `cd java && ./mvnw verify` 全绿（0 failed / 0 skipped，含 `ModularityTests` 与新增 `immd` 单测/集成测试）；
 2. 真实抓取 `immd.daily_passenger.main` 全量历史（2021-01-01 至今）落地成功、零报错，`/api/v1/{metrics,entities,latest,observations}` 均返回 200 且数据准确；
 3. 既有天气数据、Python 分析与前端 4 视图回归不受影响（`cd python && uv run pytest`、`cd web && npm run build` 保持全绿）。
+
+---
+
+## 3. P07-b 实施细则（前端双领域隔离 +「口岸客流」看板，不改后端与 Python）
+
+### 3.1 顶层领域切换与 `datasetId` 指标隔离
+- **领域状态与 URL 同步（`web/src/lib/urlState.ts` + `web/src/App.tsx`）**：
+  - 新增 `DomainMode = 'weather' | 'border'`（默认 `'weather'`，向后兼容无 `domain` 参数的既有 URL）；
+  - 顶部导航栏增加清晰的一级领域切换器：**「气象监测」** / **「口岸客流」**；
+  - **按 `datasetId` 严格隔离指标**：
+    - 气象领域仅消费 `metrics.filter(m => m.datasetId === 'hko.regional_weather')`（恢复清爽的 6 个气象指标 Tab，杜绝 `border.*` 指标混入）；
+    - 口岸领域消费 `metrics.filter(m => m.datasetId === 'immd.daily_passenger')`（8 条 `border.passengers.{arrival,departure}.*`）与 `fetchEntities('control_point')`；
+  - 顶部副标题与底部合规 Data Source 页脚随当前领域动态切换（口岸领域标注 `Data Source: DATA.GOV.HK & Immigration Department (ImmD) · Statistics on Daily Passenger Traffic (Daily)`）；
+  - 口岸领域 URL 同步：`?domain=border&brange=<30d|90d|1y|all>[&cp=<entityId>]`。
+
+### 3.2 口岸主数据静态映射（`web/src/data/hkControlPoints.ts`）
+- 新建轻量静态表，为 16 个归一化口岸提供中文名称与通道类别（`陆路` / `高铁` / `航空` / `海路` / `港珠澳大桥`），未命中时优雅回退英文原名。
+
+### 3.3 「口岸客流」看板（`web/src/components/BorderFlowView.tsx`）
+延续暖纸色编辑风，**仅复用已注册的 `echarts/core` `LineChart`（不引入 `BarChart`/`PieChart` 等新 ECharts 模块，确保 `echarts` chunk 维持 ~458 kB、0 `>500 kB` 警告）**：
+
+1. **顶部时间窗口控制（口岸专用）**：
+   - 提供 `30d` / `90d`（默认） / `1y` / `all`（`2021-01-01` 至今）；
+   - **防 `limit=10000` 静默截断规则**：全港 16 口岸合并查询在 `30d`（~480 条）、`90d`（~1,440 条）、`1y`（~5,840 条）下均低于单次 `10,000` 上限；当选择 `all` 且处于「全港总览」模式时，按年份分片并行拉取再合并，确保 2021～2026 完整无截断；在「单口岸深挖」模式下单口岸 6 年仅 ~2,175 条，单次请求即完整覆盖。
+2. **4 张口岸 KPI 卡片**（基于最新一日 `GET /api/v1/latest` 汇总）：
+   - 最新一日全港总入境人次（标注 HKT 日期，如 `2026-12-16 HKT`）
+   - 最新一日全港总出境人次
+   - 当日净流入 / 净流出（`arrival - departure`，带正负号与语义色）
+   - 最繁忙口岸（按当日入+出合计排序，显示中英文名、当日总人次与全港占比 %）
+3. **每日出入境趋势与客群构成图（ECharts `LineChart`）**：
+   - **全港总览模式（默认）**：展示全港每日总入境、总出境与净流量（可图例开关），带底部 `dataZoom` 与 `escapeHtml` 转义 Tooltip（日期 HKT、千分位数字）；
+   - **单口岸深挖模式**（点击下方排行任意口岸进入，顶部提供「返回全港总览」按钮与口岸下拉选择器）：展示该口岸每日入境/出境总人次，并提供**客群构成切换**（总人次对比 vs 香港居民 / 内地访客 / 其他访客 3 线对比，支持切换看入境或出境）；
+   - 容器常驻 + 兄弟覆盖层处理加载/错误/空态，`ResizeObserver` + `dispose()` 清理完整，全部请求接入 `AbortController`。
+4. **各口岸最新一日排行与客群占比表**（纯 HTML/Tailwind 横向比例条）：
+   - 列出全部 16 个口岸最新一日入境、出境、合计人次与全港占比进度条，按合计降序排列，标注通道类型徽章；
+   - 点击任意口岸行即可切入「单口岸深挖」模式，高亮当前选中口岸。
+5. **CSV 导出（复用顶部「导出 CSV」按钮）**：
+   - 口岸领域下点击「导出 CSV」导出当前时间窗口与视角（全港汇总或选中口岸）的日度客流序列（UTF-8 BOM，字段含 `day_hkt,scope,arrival_total,departure_total,net_flow`；单口岸模式附带 `hk_residents,mainland_visitors,other_visitors`），文件名 `city-pulse_border_<brange>.csv`。
+
+### 3.4 P07-b 验收标准（Definition of Done）
+1. `cd web && npm run build` 0 errors 且 **0 `>500 kB` chunk 警告**；
+2. 连接含全量天气 + `immd` 实库数据的本地后端做端到端浏览器联调（桌面 `1280x800` + 移动端 `390x844`）：
+   - 控制台 `0` 报错，无非中止请求失败；
+   - **气象监测领域**：指标栏严格只显示 6 个气象指标（无 `border.*` 混入），4 视图回归正常；
+   - **口岸客流领域**：4 张 KPI 卡片、每日出入境趋势图（`30d`/`90d`/`1y`/`all` 均完整无截断）、16 口岸排行与占比条均正常渲染；点击任意口岸（如 `Lo Wu`、`Airport`、`Huanggang`）进入单口岸深挖并切换客群构成正常；直接刷新 `?domain=border&brange=90d&cp=...` 恢复状态；导出 `city-pulse_border_*.csv` 成功；移动端 `390x844` 零横向溢出。

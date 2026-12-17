@@ -96,6 +96,58 @@ export function buildUhiCsv(items: UhiItem[]): string {
   return `\uFEFF${lines.join('\r\n')}\r\n`;
 }
 
+export interface BorderFlowCsvRow {
+  dayHkt: string;
+  scope: string;
+  arrivalTotal: number;
+  departureTotal: number;
+  netFlow: number;
+  hkResidents?: number;
+  mainlandVisitors?: number;
+  otherVisitors?: number;
+}
+
+const BORDER_OVERVIEW_HEADER = [
+  'day_hkt',
+  'scope',
+  'arrival_total',
+  'departure_total',
+  'net_flow',
+];
+
+const BORDER_DETAIL_HEADER = [
+  ...BORDER_OVERVIEW_HEADER,
+  'hk_residents',
+  'mainland_visitors',
+  'other_visitors',
+];
+
+export function buildBorderFlowCsv(
+  rows: BorderFlowCsvRow[],
+  includeDemographics: boolean,
+): string {
+  const header = includeDemographics ? BORDER_DETAIL_HEADER : BORDER_OVERVIEW_HEADER;
+  const lines = [header.join(',')];
+  for (const r of rows) {
+    const base = [
+      r.dayHkt,
+      r.scope,
+      String(r.arrivalTotal),
+      String(r.departureTotal),
+      String(r.netFlow),
+    ];
+    if (includeDemographics) {
+      base.push(
+        String(r.hkResidents ?? 0),
+        String(r.mainlandVisitors ?? 0),
+        String(r.otherVisitors ?? 0),
+      );
+    }
+    lines.push(base.map(escapeCsvCell).join(','));
+  }
+  return `\uFEFF${lines.join('\r\n')}\r\n`;
+}
+
 export function downloadCsv(filename: string, csvContent: string): void {
   const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
   const url = URL.createObjectURL(blob);

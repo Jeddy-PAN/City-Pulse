@@ -111,6 +111,13 @@ const hktTimeFmt = new Intl.DateTimeFormat('en-CA', {
   hour12: false,
 });
 
+const hktDateFmt = new Intl.DateTimeFormat('en-CA', {
+  timeZone: HKT_TIMEZONE,
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+});
+
 export function getMetricMeta(metric: MetricInfo | undefined, fallbackId?: string): MetricMeta {
   const id = metric?.metricId ?? fallbackId ?? '';
   const preset = METRIC_META[id];
@@ -163,6 +170,13 @@ export function formatHktTime(isoOrMs: string | number): string {
   const d = typeof isoOrMs === 'number' ? new Date(isoOrMs) : new Date(isoOrMs);
   if (Number.isNaN(d.getTime())) return '—';
   return hktTimeFmt.format(d);
+}
+
+export function formatHktDate(isoOrMs: string | number | null | undefined): string {
+  if (isoOrMs === null || isoOrMs === undefined) return '—';
+  const d = typeof isoOrMs === 'number' ? new Date(isoOrMs) : new Date(isoOrMs);
+  if (Number.isNaN(d.getTime())) return '—';
+  return hktDateFmt.format(d);
 }
 
 export function pickDefaultEntities(items: ObservationItem[]): string[] {

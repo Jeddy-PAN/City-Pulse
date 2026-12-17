@@ -3,7 +3,7 @@
 | 项目 | 内容 |
 |---|---|
 | dataset_id | `immd.daily_passenger` |
-| 状态 | **active（v1.0 全链路设计定稿，P07-a 实施中）** |
+| 状态 | **active（v1.1，P07-a 后端 + P07-b 前端看板已落地；P07-c 衍生分析待启动）** |
 | 发布机构 | 入境事务处（hk-immd） |
 | CKAN 数据集 | `hk-immd-set5-statistics-daily-passenger-traffic` |
 | 数据字典 | https://www.immd.gov.hk/opendata/eng/transport/immigration_clearance/data_specification_for_statistics_on_daily_passenger_traffic.pdf |
@@ -78,21 +78,23 @@
    - 主键 `(metric_id, entity_id, ts, grain)`，同一口岸、同一 HKT 日、同一方向与客群唯一；
    - 单次全量文件约 6.4 万行 × 4 数值列 ≈ 25.6 万观测点，`CoreRepository.upsertObservations` 按每批 `5,000` 条分片批量 upsert，保证幂等且低内存占用。
 
-## 7. 衍生分析层规则（P07-b 规划，`python/` → `mart.*`）
+## 7. 衍生分析层规则（P07-c 规划，`python/` → `mart.*`）
 
-- 后续在 P07-b 通过 Flyway `V8` 与 `python/src/citypulse_analytics/jobs/border_flow.py` 扩展：
+- 后续在 P07-c 通过 Flyway `V8` 与 `python/src/citypulse_analytics/jobs/border_flow.py` 扩展：
   - 全港日总入境 / 总出境 / 净流量与 7 日移动平均；
   - 工作日 vs 周末/公众假期节律、各口岸客流份额排行与皇岗口岸（2026-10-12 升级前后）对比；
   - 跨领域关联：极端天气/高温/强风日与全港/机场/陆路口岸出入境客流波动对照。
 
 ## 8. 服务层与应用层消费（Query API + `web/`）
 
-- **P07-a 即可直接复用的只读 API（零改代码）**：
+- **已复用只读 API（P07-a 零改代码）**：
   - `GET /api/v1/metrics`（自动返回新增 8 条 `border.passengers.*` 指标）
-  - `GET /api/v1/entities?type=control_point`（返回全部归一化口岸）
+  - `GET /api/v1/entities?type=control_point`（返回 16 个归一化口岸）
   - `GET /api/v1/latest?metric=border.passengers.arrival.total&grain=DAY`（返回最近一天全港各口岸入境人次快照）
   - `GET /api/v1/observations?metric=border.passengers.arrival.total&grain=DAY&from=...&to=...`（返回任意历史区间日度序列）
-- **P07-b 前端规划**：顶部增加轻量领域切换（「气象监测」/「口岸客流」），复用现有 API Client、ECharts 与 CSV 导出，呈现全港出入境总览、口岸排行、客群结构与净流量趋势。
+- **已落地前端看板（P07-b）**：
+  - 顶层双领域切换（`web/src/App.tsx` + `web/src/lib/urlState.ts`，`?domain=border&brange=<30d|90d|1y|all>[&cp=<entityId>]`），气象领域严格按 `datasetId === 'hko.regional_weather'` 隔离 6 指标；
+  - 独立看板 `web/src/components/BorderFlowView.tsx` + `web/src/data/hkControlPoints.ts`（16 口岸中英映射与通道徽章），提供 4 张 KPI 卡片、ECharts `LineChart` 出入境趋势与单口岸客群构成切换（`all` 按年分片拉取防 `limit=10000` 截断）、16 口岸排行占比表，以及 `web/src/lib/csv.ts` 的 `city-pulse_border_<brange>.csv` 导出。
 
 ## 9. 覆盖范围与特殊情况
 
@@ -118,4 +120,5 @@
 | v0.1 | 2026-12-11 | 从 R01、D01、D02 迁出初稿 |
 | v0.2 | 2026-12-14 | RV01：新增 `revisions: none` 及依据；tc 变体改为每周抓取 |
 | v0.3 | 2026-12-14 | RV02 #4.1：`revisions: none` 的依据按两种对比写明 |
-| v1.0 | 2026-12-17 | 按新 11 节全链路模板定稿：补齐 §5 声明式字段映射与 `split_by`/别名契约、§6 8 指标与 `DAY` 粒度落表模型、§7 P07-b 分析规划与 §8 API 消费说明 |
+| v1.0 | 2026-12-17 | 按新 11 节全链路模板定稿：补齐 §5 声明式字段映射与 `split_by`/别名契约、§6 8 指标与 `DAY` 粒度落表模型、§7 P07-c 分析规划与 §8 API 消费说明 |
+| v1.1 | 2026-12-17 | 回写 P07-a 后端落地状态与 P07-b 前端双领域隔离及 `BorderFlowView` 看板实现 |
