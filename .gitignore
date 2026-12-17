@@ -36,7 +36,7 @@ venv/
 Thumbs.db
 
 # ---- 本地数据：原始层 BlobStore 根目录（ADR-004、D03 §8）----
-data/
+/data/
 agents-output
 
 # ---- 本地 AI 跨端协作状态（不入库，AGENTS.md 正常入库）----

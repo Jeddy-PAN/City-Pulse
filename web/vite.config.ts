@@ -18,6 +18,9 @@ export default defineConfig(({ mode }) => {
       rollupOptions: {
         output: {
           manualChunks(id) {
+            if (id.includes('hk-districts.geo.json')) {
+              return 'hk-geo';
+            }
             if (id.includes('node_modules/zrender')) {
               return 'zrender';
             }

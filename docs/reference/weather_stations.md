@@ -1,19 +1,21 @@
 # 气象站 weather_stations
 
-> **暂缓（2026-12-11）**：首批不建气象站表。天气数据自带站点名，处理层直接用站点名作为观测对象，不需要这张表也能入库和画图。
+> **当前状态（v0.2，2026-12-17）**：已完成天文台官方坐标核实，在前端先行落地静态坐标参考表 `web/src/data/hkWeatherStations.ts`（64 站 WGS84 经纬度 + 海拔），用于 P04-b 全港地图点位视角；数据库 `core.entity` 表结构暂不改动，待后续做 PostGIS 空间聚合或跨数据集地理对齐时再写入 `core.entity.geom`。
 
-## 什么时候需要
+## 官方坐标来源
 
-要把天气和口岸、18 区**按地理位置对齐**时（D04 空间对齐）。
+1. **香港天文台气候信息服务——气象站资料**：https://www.hko.gov.hk/en/cis/stn.htm （涵盖人工气象站、自动气象站、自动测风站与浮标，含度分秒经纬度与海拔高度）；
+2. **DATA.GOV.HK / CSDI「香港氣象站網絡」**：`hk-hko-rss-network-of-weather-stations-in-hong-kong`（CSDI `hko_rcd_1634995599372_15888`）；
+3. **能见度站补录**：西湾河（`SWH`）取自天文台气象网络文档，中环（`Central`）对应中环码头（`CP1`）。
 
-## 当时的设想（留作参考）
+## 别名与映射约定
 
-- 一张站点表，记录每个站测哪些要素（样本：气温 39 站、湿度 26、风 30、气压 12、能见度 4，彼此不完全重叠）；
-- 每个站带坐标和所属区；**坐标来源待核实**（原 D01-Q4，候选：天文台在 CSDI 地理门户发布的空间数据）；
-- 站点名作为别名，中文名来自 tc 变体。
+- 后端入库的 `entity_id` 沿用 HKO 英文 CSV 原始站名（如 `weather_station:HK Observatory`、`weather_station:Chek Lap Kok`、`weather_station:Tsing Yi`）；
+- 静态参考表通过规范化名称与 `aliases` 字段将 CSV 简称映射到天文台官方全称与站码（如 `HK Observatory` → `HKO`、`Chek Lap Kok` → `HKA`、`Tsuen Wan` → `TWN`）。
 
 ## 修订记录
 
 | 版本 | 日期 | 修改 |
 |---|---|---|
-| v0.1 | 2026-12-11 | 从 D01 v0.5 §8.2、§10 迁出 |
+| v0.1 | 2026-12-11 | 从 D01 v0.5 §8.2、§10 迁出，首批暂缓建表 |
+| v0.2 | 2026-12-17 | 核实天文台官方站点坐标来源，落地前端静态参考表 `web/src/data/hkWeatherStations.ts` 支撑 P04-b 地图点位视角 |

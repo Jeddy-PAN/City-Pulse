@@ -13,6 +13,7 @@ import type {
   WindowRange,
 } from './api/types';
 import { KpiGrid } from './components/KpiGrid';
+import { StationMapView } from './components/StationMapView';
 import { StationPulseView } from './components/StationPulseView';
 import { StationRanking } from './components/StationRanking';
 import { WeatherChart } from './components/WeatherChart';
@@ -297,6 +298,15 @@ export function App() {
         stations: selectedEntities.map(stationName),
         station: selectedStationId || null,
       });
+    } else if (view === 'map') {
+      if (!selectedMetricId) return;
+      syncUrlState({
+        view,
+        metric: selectedMetricId,
+        window: range,
+        stations: selectedEntities.map(stationName),
+        station: selectedStationId || null,
+      });
     } else {
       if (!selectedStationId) return;
       syncUrlState({
@@ -342,9 +352,29 @@ export function App() {
     setRefreshTick((t) => t + 1);
   }, []);
 
+  const handleOpenStationPulse = useCallback((entityId: string) => {
+    setSelectedStationId(entityId);
+    setView('station');
+  }, []);
+
+  const handleAddToOverview = useCallback((entityId: string) => {
+    setSelectionHint(null);
+    setSelectedEntities((prev) => {
+      if (prev.includes(entityId)) return prev;
+      if (prev.length >= MAX_SELECTED_STATIONS) {
+        return [...prev.slice(1), entityId];
+      }
+      return [...prev, entityId];
+    });
+    setView('overview');
+  }, []);
+
   const exportRows = useMemo<CsvExportRow[]>(() => {
     if (view === 'overview') {
       return toCsvRows(selectedMetricId, meta.unitLabel, observations);
+    }
+    if (view === 'map') {
+      return toCsvRows(selectedMetricId, meta.unitLabel, latest?.items ?? []);
     }
     const orderedIds = metrics.length > 0 ? metrics.map((m) => m.metricId) : METRIC_ORDER;
     const rows: CsvExportRow[] = [];
@@ -356,7 +386,7 @@ export function App() {
     }
     rows.sort((a, b) => a.ts.localeCompare(b.ts) || a.metricId.localeCompare(b.metricId));
     return rows;
-  }, [view, selectedMetricId, meta.unitLabel, observations, metrics, stationSeries, metricMap]);
+  }, [view, selectedMetricId, meta.unitLabel, observations, latest?.items, metrics, stationSeries, metricMap]);
 
   const handleExportCsv = useCallback(() => {
     if (exportRows.length === 0) return;
@@ -401,6 +431,19 @@ export function App() {
                   }`}
                 >
                   全港对比
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={view === 'map'}
+                  onClick={() => setView('map')}
+                  className={`rounded px-2.5 py-1 text-xs font-medium transition-colors ${
+                    view === 'map'
+                      ? 'bg-[#1D2022] text-white'
+                      : 'text-[#575652] hover:bg-[#F5F4F0]'
+                  }`}
+                >
+                  全港地图
                 </button>
                 <button
                   type="button"
@@ -466,9 +509,9 @@ export function App() {
             </div>
           </div>
 
-          {/* Sub-Controls: Metric Tabs (overview) + Shared Time Window */}
+          {/* Sub-Controls: Metric Tabs (overview & map) + Shared Time Window */}
           <div className="mt-3.5 flex flex-wrap items-center justify-between gap-3">
-            {view === 'overview' ? (
+            {view !== 'station' ? (
               <div className="flex flex-wrap items-center gap-1.5" role="tablist" aria-label="气象指标">
                 {metrics.map((m) => {
                   const mMeta = getMetricMeta(m);
@@ -592,6 +635,18 @@ export function App() {
               </div>
             </div>
           </>
+        ) : view === 'map' ? (
+          <StationMapView
+            metricId={selectedMetricId}
+            meta={meta}
+            items={latest?.items ?? []}
+            latestTs={latest?.latestTs ?? null}
+            loading={latestLoading}
+            error={latestError}
+            onRetry={handleRefresh}
+            onOpenStationPulse={handleOpenStationPulse}
+            onAddToOverview={handleAddToOverview}
+          />
         ) : (
           <StationPulseView
             entities={entities}
