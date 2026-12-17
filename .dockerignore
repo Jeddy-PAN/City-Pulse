@@ -1,0 +1,12 @@
+.git/
+.github/
+data/
+samples/
+backups/
+docs/
+java/
+python/
+web/node_modules/
+web/dist/
+infra/.env
+.DS_Store

@@ -1,0 +1,22 @@
+# Docker Compose / 单机部署专用配置（D09 §6）
+# 由 infra/compose.yaml 通过 SPRING_PROFILES_ACTIVE=docker 激活
+spring:
+  datasource:
+    url: ${SPRING_DATASOURCE_URL:jdbc:postgresql://db:5432/citypulse}
+    username: ${SPRING_DATASOURCE_USERNAME:citypulse}
+    password: ${SPRING_DATASOURCE_PASSWORD}
+
+citypulse:
+  catalog:
+    root: ${CITYPULSE_CATALOG_ROOT:/app/datasets}
+    contracts-root: ${CITYPULSE_CONTRACTS_ROOT:/app/contracts/catalog}
+  ingest:
+    enabled: ${CITYPULSE_INGEST_ENABLED:true}
+    # 容器/生产部署强制关闭无鉴权运维接口（D09 §6）
+    admin-api: false
+  rawstore:
+    local-fs:
+      root: ${CITYPULSE_RAWSTORE_LOCAL_FS_ROOT:/data}
+  process:
+    enabled: true
+    admin-api: false

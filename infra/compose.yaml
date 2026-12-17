@@ -1,15 +1,20 @@
-# 本地运行环境（D09 §5）。用法：
-#   cp infra/.env.example infra/.env
-#   docker compose -f infra/compose.yaml up -d db
+# 本地与单机全栈运行环境（D09 §5）
+# 1. 开发模式（仅起数据库，应用在本机直接跑）：
+#    cp infra/.env.example infra/.env
+#    docker compose -f infra/compose.yaml up -d db
+# 2. 全栈容器模式（db + app + web + analytics 常驻定时）：
+#    docker compose -f infra/compose.yaml --profile full up -d --build
 name: city-pulse
 
 services:
   db:
     image: timescale/timescaledb-ha:pg17   # 自带 TimescaleDB + PostGIS
+    restart: unless-stopped
     environment:
       POSTGRES_DB: citypulse
       POSTGRES_USER: citypulse
-      POSTGRES_PASSWORD: ${CITYPULSE_DB_PASSWORD:?在 infra/.env 里设置}
+      POSTGRES_PASSWORD: ${CITYPULSE_DB_PASSWORD:?请在 infra/.env 中设置 CITYPULSE_DB_PASSWORD}
+      TZ: Asia/Hong_Kong
     ports:
       - "5432:5432"
     volumes:
@@ -19,7 +24,72 @@ services:
       interval: 5s
       timeout: 3s
       retries: 20
-  # app：第一段先在 IDE / 命令行里跑，Dockerfile 以后再加（D09 §5）
+
+  app:
+    profiles: ["full"]
+    build:
+      context: ../java
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      SPRING_PROFILES_ACTIVE: docker
+      SPRING_DATASOURCE_URL: jdbc:postgresql://db:5432/citypulse
+      SPRING_DATASOURCE_USERNAME: citypulse
+      SPRING_DATASOURCE_PASSWORD: ${CITYPULSE_DB_PASSWORD:?请在 infra/.env 中设置 CITYPULSE_DB_PASSWORD}
+      CITYPULSE_CATALOG_ROOT: /app/datasets
+      CITYPULSE_CONTRACTS_ROOT: /app/contracts/catalog
+      CITYPULSE_RAWSTORE_LOCAL_FS_ROOT: /data
+      CITYPULSE_INGEST_ENABLED: ${CITYPULSE_INGEST_ENABLED:-true}
+      TZ: Asia/Hong_Kong
+    volumes:
+      - ../datasets:/app/datasets:ro
+      - ../contracts/catalog:/app/contracts/catalog:ro
+      - ../data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf localhost:8080/actuator/health >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+      start_period: 25s
+
+  web:
+    profiles: ["full"]
+    build:
+      context: ..
+      dockerfile: web/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      app:
+        condition: service_healthy
+    ports:
+      - "${CITYPULSE_WEB_PORT:-8088}:80"
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 80 || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+
+  analytics:
+    profiles: ["full"]
+    build:
+      context: ../python
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      app:
+        condition: service_healthy
+    environment:
+      POSTGRES_HOST: db
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: citypulse
+      POSTGRES_USER: citypulse
+      CITYPULSE_DB_PASSWORD: ${CITYPULSE_DB_PASSWORD:?请在 infra/.env 中设置 CITYPULSE_DB_PASSWORD}
+      ANALYTICS_INTERVAL_SECONDS: ${ANALYTICS_INTERVAL_SECONDS:-1800}
+      ANALYTICS_WINDOW: ${ANALYTICS_WINDOW:-7d}
+      TZ: Asia/Hong_Kong
 
 volumes:
   db-data:

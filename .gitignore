@@ -46,3 +46,7 @@ docs/SYNC_STATE.md
 web/node_modules/
 web/dist/
 
+# ---- 本地数据库与原始层备份归档（D09 §9）----
+/backups/
+
+
